@@ -30,6 +30,9 @@ from typing import Any, Optional
 
 import httpx
 
+# Module reference, looked up at construction time (test seams patch http_clients.*).
+from . import http_clients
+
 logger = logging.getLogger("ab0t_quota.bridge")
 
 DEFAULT_TIMEOUT = 5.0  # seconds
@@ -69,10 +72,13 @@ class BridgeClient:
         self._key = api_key
         self._service = service_name
         self._timeout = timeout
-        # Long-lived client with connection pooling. Closed via close().
-        self._client = httpx.AsyncClient(
-            timeout=timeout,
+        # Long-lived client with connection pooling. Closed via close(). Used inside
+        # requests (quota checks), so it is cancellation-safe (a cancelled caller cannot
+        # strand a pool slot) with a capped pool wait. See ab0t_quota/http_clients.py.
+        self._client = http_clients.CancellationSafeAsyncClient(
+            timeout=http_clients.bounded_timeout(timeout),
             headers={"X-API-Key": api_key},
+            name="quota-bridge",
         )
 
     async def close(self) -> None:

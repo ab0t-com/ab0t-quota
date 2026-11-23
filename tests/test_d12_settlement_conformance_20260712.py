@@ -1,15 +1,13 @@
 """ST-SETTLE-1 — the settlement contract, asserted against the PYTHON implementation.
 
-Ticket: billing/output/tickets/20260712_revenue_chain_integrity (the CALLER leg).
-
 A structural-conformance entry that nothing checks is prose. This binds the declaration in
 `conformance/scenarios.json` to the actual Python constants, so the two cannot drift.
 `ab0t-quota-go/conformance/settle_st_settle_1_test.go` asserts the SAME entry against Go's
 constants — **one spec, two runtimes**, which is the whole point of the conformance file.
 
 This suite needs no infrastructure: it is a spec-vs-code assertion, not a behaviour test. The
-behaviour is proven in `test_d12_cross_house_settlement_20260712.py` (billing's REAL route, real
-DynamoDB Local, real Redis).
+behaviour is proven in `test_d12_cross_house_settlement_20260712.py` (an optional integration
+test: billing's REAL route, real DynamoDB Local, real Redis).
 """
 import json
 from pathlib import Path

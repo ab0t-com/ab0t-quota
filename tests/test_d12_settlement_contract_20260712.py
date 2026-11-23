@@ -1,16 +1,16 @@
 """The SETTLEMENT REQUEST CONTRACT — pinned against billing's REAL model and REAL law, and
 frozen for Go.
 
-Ticket: billing/output/tickets/20260712_revenue_chain_integrity (**B-D13**, W-CHAIN).
-Supersedes: `tests/.archive/test_d12_proration_conformance_20260712_superseded_by_BD13.py`.
+The billing-backed tests here are OPTIONAL INTEGRATION TESTS: they need a checkout of the billing
+service's source (pointed to by `AB0T_BILLING_ROOT`) and skip otherwise.
 
-WHAT CHANGED, AND WHY THIS FILE REPLACED THE OTHER ONE
+WHAT CHANGED, AND WHY THIS FILE REPLACED AN EARLIER ONE
 -------------------------------------------------------
-The archived test existed to make a **forced duplicate of billing's money law** detectable:
-`/settle` took a pre-computed `actual_cost`, so this library carried a port of billing's
-proration, and a frozen vector table was the tripwire that would fire if the two drifted.
+An earlier (now retired) test existed to make a **forced duplicate of billing's money law**
+detectable: `/settle` took a pre-computed `actual_cost`, so this library carried a port of
+billing's proration, and a frozen vector table was the tripwire that would fire if the two drifted.
 
-**Billing now takes the INPUTS and prices them itself.** The library's proration is **archived,
+**Billing now takes the INPUTS and prices them itself.** The library's proration was **removed,
 not synchronised** — *a copy kept in sync is still a copy*. So there is no longer a second
 implementation of the money law to guard, and nothing for that test to do.
 
@@ -21,21 +21,21 @@ most sharply — **what it does with a value it does not have.** That is what th
   1. every payload the library builds is **accepted by billing's REAL pydantic model**
      (`SettleActivationRequest`) — not by my model of it;
   2. billing's **REAL `price_usage`** prices it, and that cost is **frozen into the vector table**
-     the **Go** runtime replays (Go cannot import billing's Python; this is its only link to the
-     other house);
+     the **Go** runtime replays (Go cannot import billing's Python; this is its only link to
+     billing);
   3. the library sends **no cost, ever**;
-  4. a value it does not have is **OMITTED, not sent as `null`** (B-D14 — see below).
+  4. a value it does not have is **OMITTED, not sent as `null`** (see below).
 
-⚠️ THE TABLE IS A TRIPWIRE, NOT A CERTIFIER (B-D1)
---------------------------------------------------
-A frozen table derived from a function that has **since changed** is exactly the stale-double
-failure B-D1 describes — it would keep agreeing with a law nobody runs any more. So it is
-**re-derived by EXECUTING billing** on every run of this file, never transcribed. And it still
-cannot certify Go against the real billing service: **a Go↔real-billing test remains OWED.**
+⚠️ THE TABLE IS A TRIPWIRE, NOT A CERTIFIER
+-------------------------------------------
+A frozen table derived from a function that has **since changed** is exactly a stale test
+double — it would keep agreeing with a law nobody runs any more. So it is **re-derived by
+EXECUTING billing** on every run of this file, never transcribed. It still cannot certify the Go
+runtime against the real billing service; that needs a test of its own.
 
-RUN (needs both houses' deps in one interpreter — billing's venv has them):
-    cd <billing-service>
-    PYTHONPATH=<path-to>/ab0t-quota ./venv/bin/python -m pytest \\
+RUN (the library's and billing's dependencies in one interpreter — billing's venv has them):
+    cd <billing-service checkout>
+    AB0T_BILLING_ROOT=$PWD PYTHONPATH=<path-to>/ab0t-quota ./venv/bin/python -m pytest \\
       <path-to>/ab0t-quota/tests/test_d12_settlement_contract_20260712.py -v
 """
 import json

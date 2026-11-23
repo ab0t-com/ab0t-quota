@@ -211,6 +211,10 @@ def create_billing_router(
 
     db = checkout_store
     router = APIRouter()
+    # The router owns two long-lived HTTP clients. Exposed so the owner of the app's
+    # lifespan (setup_quota) can close them at shutdown; a consumer that mounts this
+    # router itself can `await c.close()` for each on its own shutdown.
+    router.quota_http_clients = (payment, billing)
 
     # =====================================================================
     # BILLING ROUTES (require auth)

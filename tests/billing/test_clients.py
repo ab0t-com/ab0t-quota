@@ -172,12 +172,13 @@ class TestPaymentClient:
     @pytest.mark.asyncio
     async def test_error_handling_503(self, payment_client):
         """Unreachable service raises PaymentServiceError with 503."""
-        payment_client.client = httpx.AsyncClient(
-            transport=_mock_transport({})  # no routes → connect error simulated below
-        )
-        # Force a connect error by using an invalid transport
-        payment_client.base_url = "http://192.0.2.1:9999"  # non-routable IP
-        payment_client.client = httpx.AsyncClient(timeout=0.1)
+        # The unreachable service is simulated by a transport that raises the connect error itself. This used to
+        # dial the non-routable 192.0.2.1 with a 0.1 s timeout: a real outbound connection (refused by the
+        # hermetic-suite guard in tests/conftest.py) and timing-dependent. Same scenario, no network.
+        def _unreachable(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("simulated: payment service unreachable", request=request)
+
+        payment_client.client = httpx.AsyncClient(transport=httpx.MockTransport(_unreachable))
         with pytest.raises(PaymentServiceError) as exc_info:
             await payment_client.get_plans("org-1")
         assert exc_info.value.status_code in (503, 504)

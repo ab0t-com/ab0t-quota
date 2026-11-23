@@ -1,7 +1,5 @@
 """What the library OBSERVED. Not what it costs — that is billing's business.
 
-Ticket: billing/output/tickets/20260712_revenue_chain_integrity (**B-D13**, the caller's half).
-
 THIS MODULE REPLACES A MONEY LAW WITH A REPORT
 ----------------------------------------------
 `ab0t_quota/proration.py` used to live here in spirit: a **faithful port of billing's
@@ -11,8 +9,8 @@ this library's, and the Go library's — guarded by a frozen vector table.
 
 **A copy kept in sync is still a copy.** Billing has since changed `/settle` to accept the
 **INPUTS** (`started_at`, `stopped_at`, `hourly_rate`, `allocation_fee`) and price them itself
-through the one law it owns (`app/core/proration.py::price_usage`). So the library's proration is
-**deleted**, not synchronised — archived to `ab0t_quota/.archive/` with a citation.
+through the one pricing rule it owns. So the library's proration is **deleted**, not
+synchronised.
 
   **A caller that cannot compute a cost cannot compute it wrong.**
 

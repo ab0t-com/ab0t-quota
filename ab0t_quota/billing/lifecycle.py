@@ -146,6 +146,15 @@ class LifecycleEmitter:
         else:
             self._region = aws_region or os.getenv("AWS_REGION", "us-east-1")
 
+    @property
+    def topic_configured(self) -> bool:
+        """True when an SNS lifecycle topic was resolved (0.6.10, additive, read-only).
+
+        Without one, no lifecycle event reaches billing's consumer: heartbeats are voided
+        and a stop can only settle through `/settle`. `ResourceMeter` refuses to start on an
+        emitter where this is False, so the gap is a construction error, not a runtime surprise."""
+        return self._topic_arn is not None
+
     def _get_client(self):
         if self._client is None:
             if not self._topic_arn:

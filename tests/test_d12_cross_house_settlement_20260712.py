@@ -1,18 +1,16 @@
-"""D-12, the CALLER leg — the library settles against BILLING'S REAL ENDPOINT.
+"""OPTIONAL INTEGRATION TEST: the library settles late usage against a REAL billing service.
 
-Ticket: billing/output/tickets/20260712_revenue_chain_integrity (worker W-CHAIN).
-Read first: that ticket's `information_d12_durable_settlement_20260712.md` (billing's half)
-and `DECISIONS.md` **B-D1** — the decision this file exists to discharge.
+It needs a checkout of the billing service's source (pointed to by `AB0T_BILLING_ROOT`) and skips
+otherwise — a normal `pytest` run of this library skips it.
 
 WHY THIS FILE IS NOT LIKE THE OTHER TESTS IN THIS REPO
 ------------------------------------------------------
-**B-D1, verbatim:** *"A double can prove what YOUR code does with a contract. Only the real
-system can prove the CONTRACT holds."* That decision was written after a cross-house tripwire
-(`test_settle_once_billing_retention_20260710.py`) asserted against a `FakeBilling` hard-coded
-to billing's OLD semantics — so when billing shipped the contract the tripwire was built to
-detect, **it could not tell.** A real cross-house integration test was recorded as **OWED.**
+*"A double can prove what YOUR code does with a contract. Only the real system can prove the
+CONTRACT holds."* An earlier tripwire (`test_settle_once_billing_retention_20260710.py`)
+asserted against a `FakeBilling` hard-coded to billing's OLD semantics — so when billing shipped
+the contract the tripwire was built to detect, **it could not tell.**
 
-**This is that test.** Nothing here is a double:
+**This test closes that gap.** Nothing here is a double:
 
   * billing's **REAL** `POST /billing/{org_id}/settle` route, imported from billing's own
     source tree and mounted in a FastAPI app;
@@ -20,32 +18,31 @@ detect, **it could not tell.** A real cross-house integration test was recorded 
     real three-bucket spend-order Lua, the real DynamoDB conditional write;
   * this library's **REAL** `BillingServiceClient` and **REAL** `LifecycleEmitter`, over a real
     HTTP stack (ASGI transport — real request encoding, real status codes, real error mapping);
-  * **REAL DynamoDB Local** (a throwaway table per test) and **REAL Redis (:6382)**.
+  * **REAL DynamoDB Local** (a throwaway table per test) and **REAL Redis (localhost:6382)**.
 
 The only stand-in is the *auth dependency* (billing's `BillingTransactionWriter`), which is
 overridden with an authorised user. Auth is not the contract under test; the money is.
 
 THE DEFECT
 ----------
-`shared/ab0t-quota` writes a durable intent for every money-bearing lifecycle event. When that
-event cannot be delivered before the retry horizon, the drain **voided it and alerted** — on
+This library writes a durable intent for every money-bearing lifecycle event. When that
+event cannot be delivered before the retry horizon, the drain used to **void it and alert** — on
 the premise, stated in the code, that *"a late commit would 404 at billing anyway"*. That
-premise was true. **It is now false**: billing has a durable, activation-scoped settlement path.
-Until this change, nothing called it. The endpoint existed and **the money was still lost.**
+premise was true. **It is now false**: billing has a durable, activation-scoped settlement path,
+and the library now calls it. Before that, the endpoint existed and **the money was still lost.**
 
-  `test_D12_RED_...` pins the loss AS IT EXISTS IN PRODUCTION TODAY. It is not a
-  hypothetical: it constructs the emitter exactly as production does when no settlement
-  client is wired, and asserts the money is voided and never charged.
+  `test_D12_RED_...` pins the loss that still happens when NO settlement client is wired: it
+  constructs the emitter exactly that way and asserts the money is voided and never charged.
 
-HOW TO RUN (needs BOTH houses' dependencies in one interpreter — billing's venv has them)
------------------------------------------------------------------------------------------
-    cd <billing-service>
-    PYTHONPATH=<path-to>/ab0t-quota \\
+HOW TO RUN (the library's and billing's dependencies in one interpreter — billing's venv has them)
+-------------------------------------------------------------------------------------------------
+    cd <billing-service checkout>
+    AB0T_BILLING_ROOT=$PWD PYTHONPATH=<path-to>/ab0t-quota \\
       ./venv/bin/python -m pytest \\
       <path-to>/ab0t-quota/tests/test_d12_cross_house_settlement_20260712.py -v
 
-If DynamoDB Local or Redis is down this suite **SKIPS LOUDLY** and D-12's caller leg is
-**NOT VERIFIED** — exactly-once is a conditional write and a mock cannot prove it (D-57).
+If DynamoDB Local or Redis is down this suite **SKIPS LOUDLY** and settlement against real
+billing is **NOT VERIFIED** — exactly-once is a conditional write and a mock cannot prove it.
 """
 import sys
 import time

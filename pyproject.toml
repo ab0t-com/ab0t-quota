@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ab0t-quota"
-version = "0.6.7"
+version = "0.6.10"
 description = "Shared quota, rate-limit, and tier enforcement for ab0t platform services"
 requires-python = ">=3.11"
 license = {text = "Proprietary"}
@@ -21,7 +21,7 @@ Repository = "https://github.com/ab0t-com/ab0t-quota"
 
 [project.optional-dependencies]
 # 'stripe' is required by the lib's /api/webhooks/stripe proxy for local
-# signature verification (T1 in ticket 20260516_auto_credit_invoice_paid_wiring).
+# signature verification (a webhook is verified before anything is dispatched).
 # Pinned to the same major as payment-service (==7.0.0) for cross-service
 # compatibility.
 #
@@ -42,9 +42,8 @@ include = ["ab0t_quota*"]
 "ab0t_quota.billing" = ["templates/*.html"]
 
 [tool.pytest.ini_options]
-# T-28: the default invocation collects BOTH trees. The retry-contract
-# binding lives in conformance/ (the shared spine's home); a `pytest tests/`
+# The default invocation collects BOTH trees. The retry-contract binding lives
+# in conformance/ (the spec shared with the Go runtime); a `pytest tests/`
 # invocation silently skipped it — a test that is never collected is
-# indistinguishable from one that passes. CI and every recorded suite figure
-# use the bare `pytest` default from here on (re-baselined in the work log).
+# indistinguishable from one that passes. Run the bare `pytest`.
 testpaths = ["tests", "conformance"]

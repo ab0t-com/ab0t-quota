@@ -40,6 +40,10 @@ coverage.xml
 dev/
 .private/
 
+# Retired code/tests kept on disk for internal history (any depth, e.g.
+# ab0t_quota/.archive/, tests/.archive/). Nothing imports them; not for a public repo.
+.archive/
+
 # Ticket packs — internal engineering records. NOT for a public repo.
 # They cite consumer deployments in forensic detail (production compose contents,
 # internal hostnames/ports, network names, env-file layout) and internal absolute

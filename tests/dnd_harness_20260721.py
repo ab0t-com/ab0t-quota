@@ -119,6 +119,11 @@ def install_seam_recorders(monkeypatch) -> SeamRecorders:
     monkeypatch.setattr(aioboto3, "Session", rec.record_and_raise("aioboto3"))
     monkeypatch.setattr(boto3, "client", rec.record_and_raise("boto3"))
     monkeypatch.setattr(httpx, "AsyncClient", rec.record_and_raise("httpx"))
+    # Since 0.6.9 the library's long-lived clients are CancellationSafeAsyncClient (an
+    # httpx.AsyncClient SUBCLASS bound at import), which the line above cannot see. Same
+    # "httpx" seam, so every existing assertion on calls_for("httpx") keeps its meaning.
+    import ab0t_quota.http_clients as _http_clients
+    monkeypatch.setattr(_http_clients, "CancellationSafeAsyncClient", rec.record_and_raise("httpx"))
     rec.installed = {"redis", "boto3", "aioboto3", "httpx"}
     return rec
 

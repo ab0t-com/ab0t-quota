@@ -21,9 +21,28 @@ Requires: pip install ab0t-quota[billing]
 
 from __future__ import annotations
 
-from .clients import PaymentServiceClient, PaymentServiceError, BillingServiceClient, BillingServiceError
+from .clients import (
+    PaymentServiceClient, PaymentServiceError, BillingServiceClient, BillingServiceError, RefundOutcome,
+    ReserveOutcome, ReserveResult, CommitOutcome, CommitResult,
+)
 from .models import RecordUsageRequest, UsageMetadata
 from .lifecycle import LifecycleEmitter
+from .funds_events import (
+    DispatchResult,
+    FundsEvent,
+    FundsEventDispatcher,
+    FundsEventKind,
+    InMemoryEventDedup,
+    parse_funds_event,
+)
+from .meter import (
+    InsufficientFundsError,
+    MeterConfigError,
+    MeterStateError,
+    MeteredRun,
+    ReservationLimitedError,
+    ResourceMeter,
+)
 from .budget import BudgetChecker, PricingAmbiguousError, PricingNotDeclaredError
 from .heartbeat import HeartbeatMonitor
 from .config import load_pricing
@@ -51,6 +70,23 @@ __all__ = [
     "PaymentServiceError",
     "BillingServiceClient",
     "BillingServiceError",
+    "RefundOutcome",
+    "ReserveOutcome",
+    "ReserveResult",
+    "CommitOutcome",
+    "CommitResult",
+    "ResourceMeter",
+    "MeteredRun",
+    "MeterConfigError",
+    "MeterStateError",
+    "InsufficientFundsError",
+    "ReservationLimitedError",
+    "FundsEvent",
+    "FundsEventKind",
+    "FundsEventDispatcher",
+    "DispatchResult",
+    "InMemoryEventDedup",
+    "parse_funds_event",
     "RecordUsageRequest",
     "UsageMetadata",
     "LifecycleEmitter",

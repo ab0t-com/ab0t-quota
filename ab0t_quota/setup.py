@@ -888,6 +888,9 @@ def setup_quota(
                     pass
                 except Exception:
                     pass
+            # Paid-tier HTTP clients (router payment/billing + settlement): after the
+            # drain worker has stopped, since the settlement client is its caller.
+            await _close_paid_http_clients(paid_state)
             if store is not None:
                 try:
                     await store.close()
@@ -899,6 +902,16 @@ def setup_quota(
                 logger.warning("quota redis close failed: %s", e)
 
     app.router.lifespan_context = composed_lifespan
+
+
+async def _close_paid_http_clients(paid_state: Optional[dict]) -> None:
+    """Close the long-lived paid-tier HTTP clients recorded by _wire_paid_tier_sync.
+    Best-effort: a failing close is logged and never fails the app's shutdown."""
+    for client in (paid_state or {}).get("http_clients", ()):
+        try:
+            await client.close()
+        except Exception as e:
+            logger.warning("paid-tier http client close failed: %s", e)
 
 
 # ---------------------------------------------------------------------------
@@ -2287,6 +2300,8 @@ def _wire_paid_tier_sync(
             settlement_client = BillingServiceClient(
                 base_url=_mesh_url("billing"), api_key=billing_api_key,
             )
+            # Closed by composed_lifespan's teardown, after the drain worker stops.
+            state.setdefault("http_clients", []).append(settlement_client)
         else:
             logger.error(
                 "D-12: NO billing API key — the lifecycle outbox has NO settlement "
@@ -2355,6 +2370,9 @@ def _wire_paid_tier_sync(
             # and runtime policy stay in sync.
             tier_registry=tiers,
         )
+        # The router's payment + billing clients live for the process; close them in
+        # composed_lifespan's teardown (they were never closed before 0.6.9).
+        state.setdefault("http_clients", []).extend(getattr(router, "quota_http_clients", ()))
         app.include_router(router)
         logger.info("paid-tier proxy router mounted at prefix=%s", route_prefix)
     except Exception as e:

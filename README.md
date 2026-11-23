@@ -36,6 +36,8 @@ customer portal), that needs a mesh credential — see the quickstart.
 - **DynamoDB persistence** — Redis is the hot path; DynamoDB backs up state for recovery
 - **Feature gating** — Check if a tier includes a feature (e.g. `gpu_access`, `sso`)
 - **Idempotency** — Built-in deduplication prevents double-counting on retries
+- **Metered resources** — `ResourceMeter` runs reserve → started → priced heartbeats → stop/refund in one helper; typed billing answers (`ReserveResult`, `CommitResult`, `RefundOutcome`) and `billing.funds_low` / `billing.funds_exhausted` events routed to your hooks (`ab0t_quota.billing`, `[billing]` extra)
+- **Local billing fake** — `ab0t_quota.billing.testing.FakeBilling` tests your billing integration without a billing service
 
 ## Install
 
@@ -49,7 +51,7 @@ ab0t-quota[dynamo] @ git+https://github.com/ab0t-com/ab0t-quota.git     # aiobot
 ab0t-quota[all] @ git+https://github.com/ab0t-com/ab0t-quota.git        # everything
 
 # Pin to a release tag (use the latest tag from the repo's Releases page)
-ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.5.1
+ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.6.10
 
 # Local development
 pip install -e ".[dev]"
@@ -161,8 +163,8 @@ By default the middleware **fails closed** — if Redis is unavailable, requests
 
 Every gauge `increment`/`decrement` call accepts an `idempotency_key`. Its ONE job is to make a
 retried call of the SAME lifecycle event a no-op, while a genuinely NEW event still applies. Get
-this wrong and you get exactly the bug class ticket `20260810_quota_drift_live_recurrence_permanent_fix`
-fixed: a gauge that silently drifts and never comes back down.
+this wrong and you get exactly the bug class 0.6.4–0.6.5 fixed: a gauge that silently drifts and
+never comes back down.
 
 **The rule: the key must carry a component that cannot repeat across two distinct activations of
 the same recyclable id.** A resource/container id alone is NOT enough — pools and warm-starts reuse

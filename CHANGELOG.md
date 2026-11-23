@@ -1,16 +1,150 @@
 # Changelog
 
-## [0.6.7] — Sustained tier-failure detection (RC4) + durable catalog publish (RC3)
+## [0.6.10] — 2026-11-23 — Drop-in metered resources, typed billing answers, cancellation-safe HTTP clients
+
+**This is the first tag since 0.6.7.** 0.6.8 and 0.6.9 (below) were never tagged; their changes ship
+in this release. Coming from 0.6.7 you get all three sections.
+
+**Do you need to do anything?** No signature, config key or call site changed, and nothing new is
+wired into `setup_quota` automatically. But two behaviours of the library's long-lived HTTP clients
+changed (from 0.6.9) — read **Upgrading from 0.6.7** below; it matters if your tests patch
+`httpx.AsyncClient`, or if you relied on a caller waiting the full client timeout for a free
+connection. A copy-paste notice for your team: `migrations/v0.6.7-to-v0.6.10/CLIENT_NOTICE.md`.
+
+### Upgrading from 0.6.7
+
+Applies to `PaymentServiceClient`, `BillingServiceClient` (the paid router's proxy clients and the
+outbox settlement client) and `BridgeClient`:
+
+| What | 0.6.7 | 0.6.10 |
+|---|---|---|
+| Longest wait for a free connection-pool slot (then `PoolTimeout` → the existing 504 "… service timeout") | the full client timeout (default 15 s for payment/billing, 5 s for bridge) | **5 s**, never more than the client timeout (bridge default unchanged) |
+| Caller cancelled mid-request (e.g. starlette cancels the endpoint on a client disconnect) | the request is cancelled with it (and could leak a pool slot) | the caller gets `CancelledError` at once; **the request still runs to completion upstream** and frees its slot |
+| `setup_quota(enable_paid=True)` at shutdown | these clients were never closed | closed in the existing lifespan teardown |
+| A test that patches `httpx.AsyncClient` | intercepts these clients | **no longer intercepts them** |
+
+What to do:
+- **Tests** that intercept these clients by patching `httpx.AsyncClient`: also patch
+  `ab0t_quota.http_clients.CancellationSafeAsyncClient` (it is looked up at construction time so
+  this works). Tests that replace `.client` / `._client` with a `MockTransport` client need nothing.
+- **Pool wait:** nothing, unless your service deliberately queued callers behind a full pool for
+  longer than 5 s — they now fail fast with the same 504 error and an `http_pool_exhausted` log line
+  (logger `ab0t_quota.http`). There is no setting to lengthen it.
+- **Cancellation:** nothing for reads. A cancelled write (e.g. a checkout or top-up session) now
+  completes upstream instead of being cut off at an arbitrary point. If your flow assumed a
+  disconnect aborts the upstream call, it no longer does.
+- **Mounting `create_billing_router(...)` yourself** (not via `setup_quota`): optionally
+  `await c.close()` for each client in `router.quota_http_clients` on shutdown.
+
+### Added — all opt-in, nothing to do unless you use them
+
+Same contract as the Go runtime's `meter` package (`ab0t-quota-go` v0.1.12).
+
+- **`ResourceMeter` (`ab0t_quota.billing.meter`)** — reserve → started → heartbeats → stop/refund in one
+  helper, with the right behaviour by default:
+  - every heartbeat carries `hourly_rate`, `allocation_fee` and `started_at`, so billing's funded hold
+    (hold tracks running cost; `billing.funds_low` / `billing.funds_exhausted`) is ON for meter users —
+    a heartbeat without them is silently a TTL-only extension;
+  - heartbeats are scheduled (default 300 s); `run.state()` + `meter.resume(state)` or
+    `meter.heartbeat(state)` survive a process restart / run from a sweeper;
+  - `async with meter.session(...)` stops the run on exit (billing commits what ran) or refunds it if it
+    never started; `run.close()` does the same for long-lived resources; `abort()` refuses to refund a
+    running resource;
+  - reserve sends a fresh billing `request_id` per launch and retries once with the same id on
+    502/503/504; refusals are typed (`InsufficientFundsError` with the existing `budget_exceeded` body
+    via `.to_api_error()`, `ReservationLimitedError`);
+  - prices come from `pricing.products` (`ResourceMeter(pricing=load_pricing(path))`, then
+    `product=` / `variant=`); incomplete pricing (a variant missing `price_per_hour` /
+    `allocation_price`, or several variants and no single `default: true`) is refused, never guessed;
+    product/variant ride every lifecycle event's `metadata`;
+  - funds events reach `on_funds_low` / `on_funds_exhausted(event, run)` via
+    `meter.handle_billing_event(message)`; with no hook they are logged loudly and recorded on
+    `run.funds_state` (the library never stops anything — policy is yours);
+  - construction refuses a missing billing client or emitter, an emitter with no SNS lifecycle topic
+    (`allow_missing_topic=True` to accept knowingly) and lifecycle billing OFF.
+  The meter prices nothing (billing owns the cost law); commit is the lifecycle stop event, never
+  HTTP `/commit`.
+- **Typed funds events (`ab0t_quota.billing.funds_events`)** — `parse_funds_event()` (SQS message, SNS
+  envelope, JSON or dict; non-funds events → `None`), `FundsEvent` (money as `Decimal` or `None`,
+  `is_running_resource`, `is_debt`, `dedup_key`), `FundsEventDispatcher` (hooks, windowed dedup on
+  billing's `(reservation_id, event_type, trigger)` key, claim released when a hook raises, loud
+  `NO_HOOK`), `InMemoryEventDedup`.
+- **`ab0t_quota.billing.testing.FakeBilling`** — an in-process billing client + lifecycle emitter for
+  client tests: reserve (balance, request-id idempotency, 402/429), typed refund, balance, every event
+  recorded, `unpriced_heartbeats()`, and `trigger_funds_low/exhausted()` delivering billing's exact wire
+  payload to an attached meter or dispatcher. It prices nothing.
+- **`BillingServiceClient.reserve_funds_result()` → `ReserveResult`** (`ReserveOutcome.RESERVED` /
+  `INSUFFICIENT_FUNDS` with billing's `available_balance` / `required_topup` / `LIMITED` with billing's
+  reason; anything else raises). `reserve_funds()` gains an optional `request_id` (omitted = the body is
+  exactly as before).
+- **`BillingServiceError.body`** — optional parsed JSON error body (default `None`); constructor stays
+  `BillingServiceError(status, detail)`-compatible.
+- **`LifecycleEmitter.topic_configured`** — read-only property.
+- **`BillingServiceClient.commit_reservation_result()` → `CommitResult`** — a commit that says what
+  happened, and lets you choose what billing does when usage overran the hold. `CommitOutcome`: `COMMITTED`,
+  `RECORDED_DEBT` (with `unfunded_overrun`), `INSUFFICIENT_FUNDS` (402 — nothing charged, hold still live),
+  `ALREADY_SETTLED`, `NOT_ACTIVE`, `NOT_FOUND`, `CONFLICT`, `UNAVAILABLE` (5xx / connect / timeout /
+  transport — answer unknown, retry is safe), `FAILED`; helpers `accounted` / `hold_may_remain` /
+  `retryable`. Sends billing-priced inputs (`started_at` / `stopped_at` / `hourly_rate` / `allocation_fee`)
+  and the optional `on_insufficient_funds="refuse" | "record_debt"` (your policy for an unaffordable
+  overrun; `record_debt` needs the billing-priced form and needs a billing with the option — an older
+  billing ignores it, and `CommitResult.commit_mode` stays `None`). Never raises for a billing answer;
+  `ValueError` for a request billing would refuse. `commit_reservation()` (bool) is unchanged.
+  `FakeBilling.commit_reservation_result()` with `commit_outcomes` / `commit_calls`.
+
+## [0.6.9] — not tagged; shipped in 0.6.10 — Paid-tier HTTP clients can no longer jam their connection pool
+
+No config or call-site change is required, but two client behaviours changed (pool wait, cancellation)
+— see **Upgrading from 0.6.7** under 0.6.10.
+
+- **Cancellation-safe long-lived clients.** httpcore 1.0.9 (the current release; also reproduced
+  with httpx 0.28.1 + anyio 4.16) can leave a connection-pool slot busy forever when a caller's
+  cancellation lands at the wrong instant inside a request. `PaymentServiceClient`,
+  `BillingServiceClient` (the paid router's proxy clients and the outbox settlement client) and
+  `BridgeClient` live for the whole process and are used inside requests, where starlette's
+  `BaseHTTPMiddleware` cancels the endpoint on every client disconnect; over time every proxy call
+  failed with `httpx.PoolTimeout` until a restart. Upgrading httpx does not fix it. Their `.client` /
+  `._client` is now `ab0t_quota.http_clients.CancellationSafeAsyncClient` (an `httpx.AsyncClient`
+  subclass): the cancelled caller returns at once while the request finishes and frees its slot.
+  Trade-off: a request whose caller was cancelled still completes upstream. Streaming is unchanged.
+- **Exhausted pools fail fast.** The pool wait is capped at 5 s (never above the client timeout)
+  instead of the full 15 s; `PoolTimeout` still maps to the existing 504 "… service timeout" error
+  and now logs `http_pool_exhausted` (logger `ab0t_quota.http`) with the pool's counts.
+- **Closed at shutdown.** `setup_quota(enable_paid=True)` now closes the paid router's payment and
+  billing clients and the settlement client in its existing lifespan teardown (they were never
+  closed). `create_billing_router(...)` exposes them as `router.quota_http_clients` for consumers
+  that mount the router themselves.
+- New module `ab0t_quota.http_clients` (`CancellationSafeAsyncClient`, `bounded_timeout`,
+  `pool_stats`). Attribute names are unchanged, so tests that replace `.client` / `._client` with a
+  `MockTransport` client keep working. A test that patches `httpx.AsyncClient` to intercept these
+  clients must also patch `ab0t_quota.http_clients.CancellationSafeAsyncClient` (the class is looked
+  up at construction time for exactly this).
+
+## [0.6.8] — not tagged; shipped in 0.6.10 — Typed reservation-refund outcome (answer "is a hold stranded?")
+
+Non-breaking, additive. Nothing to do unless you adopt the new method.
+
+- **`BillingServiceClient.refund_reservation_outcome()` → `RefundOutcome`** (`REFUNDED`,
+  `ALREADY_TERMINAL`, `ALREADY_SETTLED`, `NOT_FOUND`, `FAILED`; `.hold_may_remain`). Classified
+  only from billing's stable error `code` (409 `RESERVATION_NOT_ACTIVE` / `RESERVATION_ALREADY_SETTLED`,
+  404 `RESERVATION_NOT_FOUND`); anything unrecognised is `FAILED`. Lets a consumer page only when a
+  hold may actually remain (previously a 409 on an already-refunded reservation was indistinguishable
+  from a failed refund, so consumers alarmed "hold stranded" when nothing was held).
+- **`BillingServiceError.code`** — optional (default `None`), filled from the response body's
+  top-level `code`. Constructor stays `BillingServiceError(status, detail)`-compatible.
+- `refund_reservation()` unchanged: `True` only on 2xx, `False` otherwise.
+
+## [0.6.7] — Sustained tier-failure detection + durable catalog publish
 
 Non-breaking, additive; parity target for `ab0t-quota-go` v0.1.9.
 
-- **RC4 — sustained tier-lookup-failure detection.** The tier provider tracks a
+- **Sustained tier-lookup-failure detection.** The tier provider tracks a
   per-org consecutive fetch-failure streak and escalates to an ERROR-level
   `tier_lookup_failing_sustained` signal at a threshold (default 5, tunable via
   `SUSTAINED_FAILURE_THRESHOLD`), plus a `consecutive_failures(org_id)` accessor; a
   success resets the streak. **Detection-only — serving is unchanged** (last-known-good
   still applies), so a dark billing dependency pages instead of silently degrading.
-- **RC3 — durable tier-catalog publish.** A failed catalog publish now schedules a
+- **Durable tier-catalog publish.** A failed catalog publish now schedules a
   background retry-until-acked loop with capped backoff and republishes on every
   startup, instead of best-effort-once. The catalog is derived state (a pure function
   of this consumer's config), so process-lifetime retry + republish-on-startup is the
@@ -134,7 +268,7 @@ deployment's directory layout. Applies across `docs/` and the bundled Skills.
 
 ### THE CONFIG IS KING — end-customer messages are config-driven
 
-**Behaviour change, no action required** (ticket 20260722, D-CK-1…D-CK-5).
+**Behaviour change, no action required.**
 
 * `messages.py` no longer carries **any** consumer's vocabulary. The two
   lookup tables are DELETED: `ACTION_HINTS` (copy keyed on one deployment's
@@ -159,7 +293,7 @@ deployment's directory layout. Applies across `docs/` and the bundled Skills.
   thresholds previously got correct enforcement beside a wrong severity.
 * Copy lives in an overridable `Templates` dataclass (the shape the Go runtime
   had from day one). There is deliberately **no `messages` config section**
-  (D-CK-2): config supplies the facts, the library owns the sentence.
+  config supplies the facts, the library owns the sentence.
 * `quota-config.example.json` is rebuilt around **neutral generic-SaaS
   vocabulary** with a populated, annotated `resources[]` section (every
   `counter_type` demonstrated once), plus `engine_mode`, `shadow_mode`, burst,
@@ -169,18 +303,15 @@ deployment's directory layout. Applies across `docs/` and the bundled Skills.
   that one consumer's vocabulary.
 * **Permanent control:** the key/const census now forbids any
   consumer-specific identifier — resource key, tier name, service name — from
-  library LOGIC (`tests/test_declared_not_discovered_20260721.py`, D-CK-5).
+  library LOGIC (`tests/test_declared_not_discovered_20260721.py`).
 
 
-**⚠️ Breaking, action-required — shipped as a PATCH by operator decision.**
-D-1 originally set this release at `0.7.0` on this file's own stated policy
-("a change that requires you to do something to keep working is at least a
-MINOR"). The operator — who owns publishing and was given an explicit veto on
-that point — chose a patch bump, consistent with standing practice for this
+**⚠️ Breaking, action-required — shipped as a PATCH.**
+This file's own stated policy ("a change that requires you to do something to
+keep working is at least a MINOR") would make this release `0.7.0`; it was
+published as a patch bump, consistent with standing practice for this
 library. **The version number is therefore NOT a reliable signal of breakage
 for this release; the migration note is.**
-(amended). Note that consumers install `git+…@main`, so no version number
-reaches them today either way — see the pinned-releases follow-up.
 **Read `docs/migrating-from-ambient-resolution.md`
 before upgrading** and run the new `python -m ab0t_quota preflight` in CI —
 it reproduces every startup verdict read-only, before any deploy.
@@ -227,7 +358,7 @@ it reproduces every startup verdict read-only, before any deploy.
   config (2) / gate refusal (1) / unreachable-or-credentials (3).
   `--check-mesh` is opt-in and read-only; the only server-visible write is
   the counter's SCRIPT LOAD (skippable).
-* New operator assertions: `storage.redis_scripting_confirmed` (D-73's hatch
+* New operator assertions: `storage.redis_scripting_confirmed` (the hatch
   for an unrunnable SCRIPT probe — never overrides a rejected script);
   documented provider notes for CONFIG-less managed Redis.
 * New CLI verbs (names are contract, shared with Go's `quotactl`;
@@ -240,14 +371,14 @@ it reproduces every startup verdict read-only, before any deploy.
   from the enforcing gate registry, or `--local` for one verified local dev
   Redis. Never creates cloud resources.
 * New `storage` keys (schema-strict, all optional): `connect_retry_seconds`
-  (D-2 boot-retry budget, default 30); `keyspace_version` /
+  (boot-retry budget, default 30); `keyspace_version` /
   `keyspace_dual_write` — counter key shape v1/v2 + migration dual-write.
   **Defaults are v1 / no-dual: an existing consumer changing nothing is
   unaffected.** Declaring v2/dual is refused by `setup_quota` until the
   setup wiring lands (`docs/keyspace.md`); boot guards QUOTA-CFG-011/012
   protect a migrated keyspace either way.
 * `QUOTA-CFG-nnn` is now ONE registry shared byte-identically with the Go
-  runtime (`conformance/quota-cfg-registry.json`, D-13); every code is
+  runtime (`conformance/quota-cfg-registry.json`); every code is
   documented with its remedy in `docs/error-codes.md`.
 * Billing mesh API: tier-limit reads and per-org overrides accept
   `?service=` — an override can bind to one mesh service; omitted stays
@@ -260,7 +391,7 @@ it reproduces every startup verdict read-only, before any deploy.
 ## [0.6.2] — 2026-07-13
 
 ### ⚠️ Breaking (bridge mode) — bridge now FAILS CLOSED by default
-Ticket `20260712_payment_credit_calls_404` (D5). In **bridge mode**, when the mesh
+In **bridge mode**, when the mesh
 billing service is unreachable or errors, the quota gate previously **failed OPEN**
 (`decision: "allow"`) — which, during a billing outage, admits usage that can't be
 recorded = **lost revenue**. It now **fails CLOSED** (`decision: "deny"`, the guard

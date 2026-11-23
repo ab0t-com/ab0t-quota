@@ -11,12 +11,17 @@ from __future__ import annotations
 
 import logging
 import os
-from decimal import Decimal
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from enum import Enum
 from typing import Any, Optional
 from uuid import uuid4
 
 import httpx
 
+# Module reference (not `from … import`): the class is looked up at construction time, so a
+# test seam that patches ab0t_quota.http_clients.CancellationSafeAsyncClient sees every client.
+from .. import http_clients
 from .models import (
     RecordUsageRequest,
     UsageMetadata,
@@ -57,12 +62,269 @@ class PaymentServiceError(Exception):
 
 
 class BillingServiceError(Exception):
-    """Structured error from the billing service."""
+    """Structured error from the billing service.
 
-    def __init__(self, status_code: int, detail: str):
+    `code` (0.6.8, optional, default None) carries billing's stable machine-readable
+    error code from the response body (`{"detail", "code"}`) when billing sent
+    one. Existing
+    `BillingServiceError(status, detail)` constructions are unchanged."""
+
+    def __init__(self, status_code: int, detail: str, code: Optional[str] = None,
+                 body: Optional[dict] = None):
         self.status_code = status_code
         self.detail = detail
+        self.code = code
+        # `body` (0.6.10, optional, default None): billing's parsed JSON error body when it
+        # sent one. Lets a caller read a STRUCTURED `detail` (e.g. the 402 reserve refusal's
+        # available_balance / required_topup), which `detail` (a string) cannot carry.
+        self.body = body
         super().__init__(f"Billing service error ({status_code}): {detail}")
+
+
+class ReserveOutcome(str, Enum):
+    """What a reserve attempt established (0.6.10, additive). See `ReserveResult`.
+
+      RESERVED            2xx — a hold exists; `reservation_id` is set
+      INSUFFICIENT_FUNDS  402 — billing refused: the org cannot fund the hold
+      LIMITED             429 — a daily/monthly cap or the per-org reserve rate limit
+                          (`reason` says which, from billing's body when it sent one)
+
+    Anything else (5xx, 401/403, timeout, 4xx) is NOT an outcome — it raises
+    `BillingServiceError`, so a caller fails CLOSED (never launches unreserved)."""
+
+    RESERVED = "reserved"
+    INSUFFICIENT_FUNDS = "insufficient_funds"
+    LIMITED = "limited"
+
+
+@dataclass(frozen=True)
+class ReserveResult:
+    """Typed answer from `BillingServiceClient.reserve_funds_result` (0.6.10, additive).
+
+    Money is Decimal or None (None = billing did not say; never invented as 0)."""
+
+    outcome: ReserveOutcome
+    reservation_id: Optional[str] = None
+    reserved_amount: Optional[Decimal] = None
+    expires_at: Optional[str] = None
+    available_balance: Optional[Decimal] = None
+    requested_amount: Optional[Decimal] = None
+    required_topup: Optional[Decimal] = None
+    reason: Optional[str] = None
+    request_id: Optional[str] = None
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def reserved(self) -> bool:
+        return self.outcome is ReserveOutcome.RESERVED
+
+
+def _money_or_none(value: Any) -> Optional[Decimal]:
+    """Decimal from a wire money value, or None when absent/unparseable (never 0)."""
+    if value is None or value == "":
+        return None
+    try:
+        out = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return out if out.is_finite() else None
+
+
+class RefundOutcome(str, Enum):
+    """What a reservation refund attempt established (0.6.8).
+
+    Answers the question a caller's alarm actually needs: "may a hold still be
+    stranded?" (`hold_may_remain`). Classified ONLY from billing's stable error
+    `code` — never from the free-text detail — and anything not positively
+    recognised is FAILED (fail loud: a hold MAY remain).
+
+      REFUNDED          2xx — the hold was released by this call
+      ALREADY_TERMINAL  409 RESERVATION_NOT_ACTIVE — refunded/released/expired
+                        earlier; nothing is held under this id
+      ALREADY_SETTLED   409 RESERVATION_ALREADY_SETTLED — committed; the money is
+                        accounted, nothing is held
+      NOT_FOUND         404 RESERVATION_NOT_FOUND — no reservation/hold exists
+      FAILED            anything else (5xx, auth, timeout, unknown code)
+    """
+
+    REFUNDED = "refunded"
+    ALREADY_TERMINAL = "already_terminal"
+    ALREADY_SETTLED = "already_settled"
+    NOT_FOUND = "not_found"
+    FAILED = "failed"
+
+    @property
+    def hold_may_remain(self) -> bool:
+        return self is RefundOutcome.FAILED
+
+
+_REFUND_CODE_OUTCOMES = {
+    (409, "RESERVATION_NOT_ACTIVE"): RefundOutcome.ALREADY_TERMINAL,
+    (409, "RESERVATION_ALREADY_SETTLED"): RefundOutcome.ALREADY_SETTLED,
+    (404, "RESERVATION_NOT_FOUND"): RefundOutcome.NOT_FOUND,
+}
+
+
+#: `on_insufficient_funds` values billing's `/commit` accepts (0.6.10, additive). Absent = refuse.
+ON_INSUFFICIENT_FUNDS_REFUSE = "refuse"
+ON_INSUFFICIENT_FUNDS_RECORD_DEBT = "record_debt"
+
+
+class CommitOutcome(str, Enum):
+    """What a reservation commit established (0.6.10, additive). See `CommitResult`.
+
+    Classified from the HTTP status and billing's stable error ``code`` — never the free text.
+
+      COMMITTED           2xx — the usage is charged; no debt was recorded
+      RECORDED_DEBT       2xx with ``unfunded_overrun > 0`` — charged in FULL, the part the org could
+                          not fund recorded as debt (only when you sent ``on_insufficient_funds="record_debt"``)
+      INSUFFICIENT_FUNDS  402 — refused: the overrun exceeds the hold + the org's funds. NOTHING was
+                          charged and the hold is still live (it expires at $0 if nobody acts): retry
+                          with ``on_insufficient_funds="record_debt"`` or decide otherwise (your policy)
+      ALREADY_SETTLED     409 RESERVATION_ALREADY_SETTLED — the money is accounted; stop
+      NOT_ACTIVE          409 RESERVATION_NOT_ACTIVE — refunded/released/expired: NO money was taken
+                          for this usage; investigate (``settle_activation`` lands late usage)
+      NOT_FOUND           404 RESERVATION_NOT_FOUND, or billing's uncoded ownership 404 — no live
+                          reservation under this id for this org (``settle_activation`` if usage happened)
+      CONFLICT            409 CONCURRENT_MODIFICATION / RESERVATION_COMMIT_CONFLICT — retry
+      UNAVAILABLE         5xx, connect failure, timeout, transport error — billing's answer is UNKNOWN;
+                          retrying the SAME commit is safe (billing replays a completed commit or
+                          answers ALREADY_SETTLED)
+      FAILED              anything else (400/401/403/422, an uncoded 409, an unknown code)
+    """
+
+    COMMITTED = "committed"
+    RECORDED_DEBT = "recorded_debt"
+    INSUFFICIENT_FUNDS = "insufficient_funds"
+    ALREADY_SETTLED = "already_settled"
+    NOT_ACTIVE = "not_active"
+    NOT_FOUND = "not_found"
+    CONFLICT = "conflict"
+    UNAVAILABLE = "unavailable"
+    FAILED = "failed"
+
+    @property
+    def accounted(self) -> bool:
+        """True when the usage's money is on billing's books (this call or an earlier one)."""
+        return self in (CommitOutcome.COMMITTED, CommitOutcome.RECORDED_DEBT, CommitOutcome.ALREADY_SETTLED)
+
+    @property
+    def hold_may_remain(self) -> bool:
+        """True when a live hold may still exist under this reservation (act: retry, settle or refund)."""
+        return self in (CommitOutcome.INSUFFICIENT_FUNDS, CommitOutcome.CONFLICT,
+                        CommitOutcome.UNAVAILABLE, CommitOutcome.FAILED)
+
+    @property
+    def retryable(self) -> bool:
+        """True when retrying the same commit unchanged may succeed."""
+        return self in (CommitOutcome.CONFLICT, CommitOutcome.UNAVAILABLE)
+
+
+_COMMIT_CODE_OUTCOMES = {
+    (409, "RESERVATION_ALREADY_SETTLED"): CommitOutcome.ALREADY_SETTLED,
+    (409, "RESERVATION_NOT_ACTIVE"): CommitOutcome.NOT_ACTIVE,
+    (409, "CONCURRENT_MODIFICATION"): CommitOutcome.CONFLICT,
+    (409, "RESERVATION_COMMIT_CONFLICT"): CommitOutcome.CONFLICT,
+    (404, "RESERVATION_NOT_FOUND"): CommitOutcome.NOT_FOUND,
+    # billing's /commit ownership guard answers an UNCODED 404 on purpose (no enumeration oracle)
+    (404, None): CommitOutcome.NOT_FOUND,
+}
+
+
+def _classify_commit_error(status_code: int, code: Optional[str]) -> CommitOutcome:
+    if status_code == 402:
+        return CommitOutcome.INSUFFICIENT_FUNDS
+    if status_code >= 500:
+        return CommitOutcome.UNAVAILABLE
+    return _COMMIT_CODE_OUTCOMES.get((status_code, code), CommitOutcome.FAILED)
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    """Typed answer from `BillingServiceClient.commit_reservation_result` (0.6.10, additive).
+
+    Money is Decimal or None (None = billing did not say; never invented as 0). ``commit_mode`` is
+    ``"record_debt"`` only when billing HONOURED that option (an older billing ignores it and leaves
+    this None). ``status_code`` / ``code`` are set for error answers (``status_code`` None on 2xx
+    and on a transport failure)."""
+
+    outcome: CommitOutcome
+    reservation_id: str
+    reserved_amount: Optional[Decimal] = None
+    actual_cost: Optional[Decimal] = None
+    refunded_amount: Optional[Decimal] = None
+    unfunded_overrun: Optional[Decimal] = None
+    new_balance: Optional[Decimal] = None
+    commit_mode: Optional[str] = None
+    status_code: Optional[int] = None
+    code: Optional[str] = None
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def accounted(self) -> bool:
+        return self.outcome.accounted
+
+    @property
+    def hold_may_remain(self) -> bool:
+        return self.outcome.hold_may_remain
+
+    @property
+    def retryable(self) -> bool:
+        return self.outcome.retryable
+
+
+def _wire_time(value: Any) -> Any:
+    return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def _commit_request_body(
+    org_id: str, reservation_id: str, *,
+    actual_usage: Optional[dict],
+    started_at: Any, stopped_at: Any,
+    hourly_rate: Any, allocation_fee: Any,
+    on_insufficient_funds: Optional[str],
+    tool_id: str,
+) -> dict:
+    """The `/commit` body for `commit_reservation_result` (and `testing.FakeBilling`, so both refuse
+    the same mistakes). Raises ValueError for a request billing would refuse or could not price."""
+    if not reservation_id:
+        raise ValueError("commit needs a reservation_id")
+    if on_insufficient_funds not in (None, ON_INSUFFICIENT_FUNDS_REFUSE, ON_INSUFFICIENT_FUNDS_RECORD_DEBT):
+        raise ValueError(
+            "on_insufficient_funds must be None, %r or %r (got %r)"
+            % (ON_INSUFFICIENT_FUNDS_REFUSE, ON_INSUFFICIENT_FUNDS_RECORD_DEBT, on_insufficient_funds))
+    if (started_at is None) != (stopped_at is None):
+        raise ValueError("started_at and stopped_at go together: send both (billing prices the usage) or neither")
+    billing_priced = started_at is not None
+    if on_insufficient_funds == ON_INSUFFICIENT_FUNDS_RECORD_DEBT and not billing_priced:
+        raise ValueError(
+            "on_insufficient_funds='record_debt' needs a billing-priced commit: send started_at and "
+            "stopped_at (and hourly_rate / allocation_fee). Billing refuses to record debt for a "
+            "caller-computed cost (422 RECORD_DEBT_REQUIRES_BILLING_PRICING).")
+    if not billing_priced and not actual_usage:
+        raise ValueError(
+            "a commit needs either started_at + stopped_at (billing prices it — preferred) or "
+            "actual_usage with a cost (deprecated caller-priced path)")
+    body: dict = {"reservation_id": reservation_id}
+    if actual_usage:
+        body["actual_usage"] = dict(actual_usage)
+    else:
+        # Billing's /commit validates `actual_usage` as a usage record even when it prices the
+        # commit itself; on that path the cost below is ignored (billing uses the inputs).
+        body["actual_usage"] = {
+            "org_id": org_id, "user_id": "", "tool_id": tool_id, "session_id": "",
+            "cost": "0", "platform_fee": "0", "reservation_id": reservation_id,
+        }
+    if billing_priced:
+        body["started_at"] = _wire_time(started_at)
+        body["stopped_at"] = _wire_time(stopped_at)
+        if hourly_rate is not None:
+            body["hourly_rate"] = str(hourly_rate)
+        if allocation_fee is not None:
+            body["allocation_fee"] = str(allocation_fee)
+    if on_insufficient_funds is not None:
+        body["on_insufficient_funds"] = on_insufficient_funds
+    return body
 
 
 # =========================================================================
@@ -81,6 +343,28 @@ def _extract_detail(response: httpx.Response) -> str:
         pass
     text = (response.text or "").strip()
     return text[:500] if text else f"HTTP {response.status_code}"
+
+
+def _extract_code(response: httpx.Response) -> Optional[str]:
+    """Billing's stable machine-readable error code (top-level `code`), or None."""
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if isinstance(body, dict):
+        code = body.get("code")
+        if isinstance(code, str) and code.strip():
+            return code.strip()
+    return None
+
+
+def _extract_body(response: httpx.Response) -> Optional[dict]:
+    """Billing's parsed JSON error body (a dict), or None."""
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
 
 
 def _api_key_headers(api_key: str) -> dict[str, str]:
@@ -108,7 +392,12 @@ class PaymentServiceClient:
     def __init__(self, base_url: str, api_key: str, timeout: float = 15.0):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
-        self.client = httpx.AsyncClient(timeout=timeout)
+        # Long-lived and used inside requests (the paid-router proxy routes): a caller
+        # cancelled mid-request must not strand a pool slot, and an exhausted pool must
+        # fail fast (pool wait 5 s, not the full timeout). See ab0t_quota/http_clients.py.
+        self.client = http_clients.CancellationSafeAsyncClient(
+            timeout=http_clients.bounded_timeout(timeout), name="payment",
+        )
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
@@ -292,7 +581,10 @@ class BillingServiceClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.service_name = (service_name or "").strip() or None
-        self.client = httpx.AsyncClient(timeout=timeout)
+        # Same as PaymentServiceClient: cancellation-safe, pool wait capped (http_clients.py).
+        self.client = http_clients.CancellationSafeAsyncClient(
+            timeout=http_clients.bounded_timeout(timeout), name="billing",
+        )
 
     def _resolve_tool_id(self, tool_id: Optional[str]) -> str:
         """Caller identity for a metering row: explicit arg → constructor
@@ -332,7 +624,8 @@ class BillingServiceClient:
         if response.status_code >= 400:
             detail = _extract_detail(response)
             logger.warning("billing_error url=%s status=%s detail=%s", url, response.status_code, detail)
-            raise BillingServiceError(response.status_code, detail)
+            raise BillingServiceError(response.status_code, detail, code=_extract_code(response),
+                                      body=_extract_body(response))
 
         return response.json()
 
@@ -414,8 +707,8 @@ class BillingServiceClient:
         This is the METERING path, NOT the money path. The actual charge is the
         reserve -> commit proration done by billing's lifecycle consumer at
         stop/delete. To avoid double-charging / cost fabrication, this row MUST
-        send cost="0" + platform_fee="0" + reservation_id (see ticket
-        20260615_inter_service_contract_drift, WORKFLOW_FINDINGS section 2).
+        send cost="0" + platform_fee="0" + reservation_id (a priced usage row
+        next to the reservation's own commit would charge the usage twice).
         These defaults are baked in here so a metering caller can never enter
         billing's priced branch (MINIMUM_USAGE_COST floor + balance debit).
 
@@ -423,9 +716,9 @@ class BillingServiceClient:
         dimensions go in the metadata channel via UsageMetadata; never put a
         session token in session_id. Best-effort: returns {} on billing error.
 
-        `tool_id` is the CALLER's identity. It used to default to the literal
-        "sandbox-platform", so every other consumer's rows were mis-attributed
-        to one company. It now resolves explicit arg → constructor
+        `tool_id` is the CALLER's identity. It used to default to one hard-coded
+        consumer name, so every other consumer's rows were mis-attributed to
+        that one service. It now resolves explicit arg → constructor
         `service_name` → `AB0T_SERVICE_NAME`, and REFUSES (ValueError, after an
         ERROR log) if none is available. A row with no identity is dropped
         loudly, never filed under someone else's name.
@@ -450,7 +743,7 @@ class BillingServiceClient:
         reservation_id: Optional[str] = None,
         usage_record_id: Optional[str] = None,
     ) -> dict:
-        """Settle usage that can no longer be committed. **D-12 — the revenue-loss close.**
+        """Settle usage that can no longer be committed — so late usage is billed, not lost.
 
         `POST /billing/{org_id}/settle`. Billing's `/commit` is state-guarded on a LIVE Redis
         reservation hash: past the reservation window it 404s and the revenue is **lost
@@ -458,9 +751,8 @@ class BillingServiceClient:
         hash, so a settlement arriving arbitrarily late still lands, in the correct
         three-bucket spend order.
 
-        Ticket: billing/output/tickets/20260712_revenue_chain_integrity (billing's half:
-        TASK B-1 / W-D12). This method is the CALLER — without it, billing's settlement
-        endpoint is a mechanism nobody invokes, and the money is still gone (D-64).
+        This method is the CALLER of that endpoint — without it, billing's settlement
+        endpoint is a mechanism nobody invokes, and the money is still gone.
 
         ⚠️ `settlement_key` is the ONLY thing standing between a retry and a double-charge.
         Billing dedups it with a **DynamoDB conditional write that has NO TTL** — the dedup is
@@ -470,28 +762,27 @@ class BillingServiceClient:
           1. **Reusing a key across two genuinely different settlements silently refuses the
              second.** Uniqueness is a contract, not a nicety.
           2. **Pass `reservation_id`** — the same key billing's OWN SQS lifecycle consumer
-             uses (`lifecycle_consumer.py:425`: `settlement_key=reservation_id`). This is what
+             settles under (`settlement_key=reservation_id`). This is what
              makes the two settlement paths dedup **against each other**: if this library
              settles an event and the SNS copy of that same event is later delivered to
              billing's consumer, billing's DynamoDB condition refuses the second. Keying on
              anything else (e.g. `activation_id`) would open a **double-charge** — two keys,
              one usage, two debits.
 
-        ⚠️ **THIS SENDS THE INPUTS, NOT A COST (B-D13).**
-        ----------------------------------------------------
+        ⚠️ **THIS SENDS THE INPUTS, NOT A COST.**
+        -----------------------------------------
         We send what we **OBSERVED** — when it started, when it stopped, the rate we were
-        quoted — and **billing computes what it costs** with the one law it owns
-        (`app/core/proration.py::price_usage`).
+        quoted — and **billing computes what it costs** with the one pricing rule it owns.
 
         This method used to send a pre-computed `actual_cost`, and that single field pushed the
         cost law across the mesh boundary: this library carried a **port of billing's
-        proration**, as did the Go library. Three implementations of one money law
-        (**D-35**). They were guarded by a frozen vector table — but *a copy kept in sync is
-        still a copy*, and it stays equal only until the day it doesn't, silently.
+        proration**, as did the Go library. Three implementations of one money law. They were
+        guarded by a frozen vector table — but *a copy kept in sync is still a copy*, and it
+        stays equal only until the day it doesn't, silently.
 
           **A caller that cannot compute a cost cannot compute it wrong.**
 
-        The library's proration is **archived**, not synchronised (`ab0t_quota/.archive/`).
+        The library's proration was removed, not synchronised.
         **Do not reintroduce arithmetic here.** In particular: if `hourly_rate` is missing, do
         NOT invent one. Billing prices a rate-less runtime at **ZERO and ALERTS**
         (`settle_missing_hourly_rate`) — a fabricated price is worse than no price, and that
@@ -500,8 +791,7 @@ class BillingServiceClient:
         Idempotent. A replay returns HTTP 200 with `replayed=true` and the ORIGINAL payload;
         no money moves.
 
-        Raises `BillingServiceError`. The status codes are billing's real contract, read from
-        its handler (`app/api/billing.py` → `app/core/reservation.py::settle_activation`):
+        Raises `BillingServiceError`. The status codes are billing's `/settle` contract:
           * **409** — "not eligible for settlement": `/commit` already took this money, or the
             reservation is still live and `/commit` should be used. **The books are correct.**
             This is NOT an error and NOT a revenue loss — the caller must treat it as success.
@@ -516,10 +806,10 @@ class BillingServiceClient:
             "settlement_key": settlement_key,
             **observation.to_settlement_payload(),
         }
-        # B-D14, not recreated: send absence as ABSENCE. `to_settlement_payload()` OMITS a money
-        # key it has no value for rather than sending an explicit `null` — because the bug we
-        # just killed was an always-present key whose value was sometimes `None`, against a
-        # `.get(k, default)` on the other side that only defaults on an ABSENT key.
+        # Send absence as ABSENCE. `to_settlement_payload()` OMITS a money key it has no value
+        # for rather than sending an explicit `null` — an always-present key whose value is
+        # sometimes `None` defeats a `.get(k, default)` on the other side, which only defaults
+        # on an ABSENT key.
         if reservation_id is not None:
             body["reservation_id"] = reservation_id
         if usage_record_id is not None:
@@ -556,8 +846,6 @@ class BillingServiceClient:
         against `expected_source_tier`. Mismatch → 409 (the credit came
         from a different subscription; don't wipe). Idempotent on
         `idempotency_key`.
-
-        See ticket 20260516_paid_plan_balance_model_gap (Phase 3.2).
         """
         return await self._request(
             "POST", f"/billing/{org_id}/reset-subscription-credit",
@@ -621,29 +909,102 @@ class BillingServiceClient:
         self, org_id: str, user_id: str, estimated_cost: str,
         tool_id: str = "default", session_id: str = "",
         operation_type: str = "api_call", metadata: Optional[dict] = None,
+        request_id: Optional[str] = None,
     ) -> Optional[str]:
         """Reserve funds before provisioning. Returns reservation_id or None on 402.
 
         operation_type default aligns with billing's ReservationRequest default
-        (billing/output/app/models/billing.py:218 -> "api_call"). The client
+        ("api_call"). The client
         always sends operation_type on the wire, so billing never applies its
         own default; matching the defaults keeps callers that rely on the
         default sending the value billing's contract would have chosen (it also
         feeds billing's fallback idempotency fingerprint). Pass an explicit
         value (e.g. the resource_type) to categorise the reservation.
+
+        `request_id` (0.6.10, optional): billing's idempotency key for this
+        reserve — a retry with the same id returns the SAME reservation instead
+        of a second hold. Omitted (the default) = the body is exactly as before
+        and billing falls back to its short-lived request fingerprint. Use one id
+        per launch attempt, never one per resource (a restarted resource is a new
+        lifetime and needs a new reservation).
         """
         try:
-            data = await self._request("POST", f"/billing/{org_id}/reserve", json={
-                "org_id": org_id, "user_id": user_id, "tool_id": tool_id,
-                "estimated_cost": str(estimated_cost),
-                "session_id": session_id, "operation_type": operation_type,
-                "metadata": metadata or {},
-            })
+            data = await self._request("POST", f"/billing/{org_id}/reserve", json=self._reserve_body(
+                org_id, user_id, estimated_cost, tool_id=tool_id, session_id=session_id,
+                operation_type=operation_type, metadata=metadata, request_id=request_id,
+            ))
             return data.get("reservation_id")
         except BillingServiceError as e:
             if e.status_code == 402:
                 return None
             raise
+
+    @staticmethod
+    def _reserve_body(org_id: str, user_id: str, estimated_cost: Any, *, tool_id: str,
+                      session_id: str, operation_type: str, metadata: Optional[dict],
+                      request_id: Optional[str]) -> dict:
+        body = {
+            "org_id": org_id, "user_id": user_id, "tool_id": tool_id,
+            "estimated_cost": str(estimated_cost),
+            "session_id": session_id, "operation_type": operation_type,
+            "metadata": metadata or {},
+        }
+        if request_id is not None:
+            body["request_id"] = request_id
+        return body
+
+    async def reserve_funds_result(
+        self, org_id: str, user_id: str, estimated_cost: Any, *,
+        tool_id: str = "default", session_id: str = "",
+        operation_type: str = "api_call", metadata: Optional[dict] = None,
+        request_id: Optional[str] = None,
+    ) -> ReserveResult:
+        """Reserve funds and say WHAT happened (0.6.10, additive) — see ReserveOutcome.
+
+        Same request as `reserve_funds` (which is unchanged). Differences:
+          * 402 keeps billing's numbers (`available_balance`, `requested_amount`,
+            `required_topup`) instead of collapsing to None;
+          * 429 is an outcome (`LIMITED`, `reason` = billing's `error` code such as
+            `daily_limit_exceeded`, or `rate_limited` when billing sent only text);
+          * every other failure RAISES `BillingServiceError` (fail closed).
+        """
+        try:
+            data = await self._request("POST", f"/billing/{org_id}/reserve", json=self._reserve_body(
+                org_id, user_id, estimated_cost, tool_id=tool_id, session_id=session_id,
+                operation_type=operation_type, metadata=metadata, request_id=request_id,
+            ))
+        except BillingServiceError as e:
+            if e.status_code not in (402, 429):
+                raise
+            body = e.body if isinstance(e.body, dict) else {}
+            detail = body.get("detail") if isinstance(body.get("detail"), dict) else {}
+            if e.status_code == 402:
+                return ReserveResult(
+                    outcome=ReserveOutcome.INSUFFICIENT_FUNDS,
+                    available_balance=_money_or_none(detail.get("available_balance")),
+                    requested_amount=_money_or_none(detail.get("requested_amount")),
+                    required_topup=_money_or_none(detail.get("required_topup")),
+                    reason=str(detail.get("error") or "insufficient_balance"),
+                    request_id=request_id, raw=body,
+                )
+            return ReserveResult(
+                outcome=ReserveOutcome.LIMITED,
+                reason=str(detail.get("error") or "rate_limited"),
+                request_id=request_id, raw=body,
+            )
+        data = data if isinstance(data, dict) else {}
+        reservation_id = data.get("reservation_id")
+        if not reservation_id:
+            # A 2xx without an id is not a reservation we can commit or refund.
+            raise BillingServiceError(502, "Billing reserve answered without a reservation_id")
+        return ReserveResult(
+            outcome=ReserveOutcome.RESERVED,
+            reservation_id=str(reservation_id),
+            reserved_amount=_money_or_none(data.get("reserved_amount")),
+            expires_at=(str(data["expires_at"]) if data.get("expires_at") else None),
+            available_balance=_money_or_none(data.get("available_balance")),
+            request_id=request_id, raw=data,
+        )
 
     async def commit_reservation(
         self, org_id: str, reservation_id: str,
@@ -659,15 +1020,96 @@ class BillingServiceClient:
         except BillingServiceError:
             return False
 
+    async def commit_reservation_result(
+        self, org_id: str, reservation_id: str, *,
+        actual_usage: Optional[dict] = None,
+        started_at: Any = None,
+        stopped_at: Any = None,
+        hourly_rate: Any = None,
+        allocation_fee: Any = None,
+        on_insufficient_funds: Optional[str] = None,
+        tool_id: Optional[str] = None,
+    ) -> CommitResult:
+        """Commit a reservation and say WHAT happened (0.6.10, additive) — see CommitOutcome.
+
+        `commit_reservation` (bool) is unchanged. Prefer the billing-priced form: pass
+        ``started_at`` / ``stopped_at`` (datetimes or ISO strings) with ``hourly_rate`` /
+        ``allocation_fee`` and billing prices the usage with its own cost law; ``actual_usage`` may
+        then be omitted (the library sends the usage-record shape billing validates).
+
+        ``on_insufficient_funds`` — YOUR policy for this commit when the usage exceeds the hold AND
+        the org's funds: None / ``"refuse"`` = billing's default (402 → ``INSUFFICIENT_FUNDS``,
+        nothing charged); ``"record_debt"`` = charge in full and record the shortfall as debt
+        (``RECORDED_DEBT`` with ``unfunded_overrun``; billing also alerts ops and publishes
+        ``funds_exhausted`` with trigger ``commit_overrun``). ``record_debt`` requires the
+        billing-priced form.
+
+        Raises ValueError (before any network) for a request billing would refuse or could not
+        price. Never raises for a billing answer or a transport failure (``UNAVAILABLE``).
+        """
+        body = _commit_request_body(
+            org_id, reservation_id,
+            actual_usage=actual_usage, started_at=started_at, stopped_at=stopped_at,
+            hourly_rate=hourly_rate, allocation_fee=allocation_fee,
+            on_insufficient_funds=on_insufficient_funds,
+            tool_id=(tool_id or self.service_name or os.getenv("AB0T_SERVICE_NAME") or "default"),
+        )
+        try:
+            data = await self._request("POST", f"/billing/{org_id}/commit", json=body)
+        except BillingServiceError as e:
+            outcome = _classify_commit_error(e.status_code, e.code)
+            if outcome in (CommitOutcome.UNAVAILABLE, CommitOutcome.FAILED):
+                logger.warning("billing_commit_not_accounted reservation=%s status=%s code=%s outcome=%s",
+                               reservation_id, e.status_code, e.code, outcome.value)
+            return CommitResult(outcome=outcome, reservation_id=reservation_id,
+                                status_code=e.status_code, code=e.code,
+                                raw=(e.body if isinstance(e.body, dict) else {}))
+        except (httpx.HTTPError, ValueError) as e:
+            # A transport failure other than connect/timeout (which _request maps to 503/504), or a
+            # 2xx whose body is not JSON: billing's answer is unknown — never read as committed.
+            logger.warning("billing_commit_answer_unknown reservation=%s error=%s", reservation_id, e)
+            return CommitResult(outcome=CommitOutcome.UNAVAILABLE, reservation_id=reservation_id)
+        data = data if isinstance(data, dict) else {}
+        unfunded = _money_or_none(data.get("unfunded_overrun"))
+        commit_mode = data.get("commit_mode")
+        return CommitResult(
+            outcome=(CommitOutcome.RECORDED_DEBT if unfunded is not None and unfunded > 0
+                     else CommitOutcome.COMMITTED),
+            reservation_id=str(data.get("reservation_id") or reservation_id),
+            reserved_amount=_money_or_none(data.get("reserved_amount")),
+            actual_cost=_money_or_none(data.get("actual_cost")),
+            refunded_amount=_money_or_none(data.get("refunded_amount")),
+            unfunded_overrun=unfunded,
+            new_balance=_money_or_none(data.get("new_balance")),
+            commit_mode=(str(commit_mode) if commit_mode else None),
+            raw=data,
+        )
+
     async def refund_reservation(
         self, org_id: str, reservation_id: str, reason: str = "cancelled",
     ) -> bool:
-        """Refund a reservation (launch failure, cancellation)."""
+        """Refund a reservation (launch failure, cancellation).
+
+        True only when billing released the hold now (2xx); False for ANY other
+        answer. Unchanged since 0.6.7. Use `refund_reservation_outcome` to tell
+        "nothing was held" from "a hold may be stranded"."""
+        return (await self.refund_reservation_outcome(org_id, reservation_id, reason)) is RefundOutcome.REFUNDED
+
+    async def refund_reservation_outcome(
+        self, org_id: str, reservation_id: str, reason: str = "cancelled",
+    ) -> RefundOutcome:
+        """Refund a reservation and say WHAT happened (0.6.8) — see RefundOutcome.
+
+        Never raises for a billing answer, a connect failure or a timeout (those
+        are FAILED — `_request` maps them to 503/504); any OTHER transport error
+        propagates exactly as `refund_reservation` always did. Idempotent from the caller's side:
+        refunding an already-refunded reservation is ALREADY_TERMINAL, never a
+        second refund (billing's refund Lua gates on status == 'active')."""
         try:
             await self._request("POST", f"/billing/{org_id}/refund", json={
                 "reservation_id": reservation_id,
                 "reason": reason,
             })
-            return True
-        except BillingServiceError:
-            return False
+            return RefundOutcome.REFUNDED
+        except BillingServiceError as e:
+            return _REFUND_CODE_OUTCOMES.get((e.status_code, e.code), RefundOutcome.FAILED)
