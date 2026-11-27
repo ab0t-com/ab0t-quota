@@ -4,7 +4,7 @@ ab0t-quota — Shared quota, rate-limit, and tier enforcement for ab0t platform 
 Usage:
     from ab0t_quota import QuotaEngine, QuotaGuard, QuotaResult
     from ab0t_quota.models import TierConfig, ResourceDef, QuotaCheckRequest
-    from ab0t_quota.tiers import DEFAULT_TIERS
+    from ab0t_quota import load_config, load_tiers   # tiers come from YOUR quota-config.json
 """
 
 from .engine import QuotaEngine
@@ -39,7 +39,7 @@ from .activations import (
 from .reconcile import LibraryReconciler, ReconcileConfig
 from .alerts import DriftAlertManager
 
-__version__ = "0.6.10"
+__version__ = "0.7.0"
 
 __all__ = [
     # Engine & middleware

@@ -27,7 +27,7 @@ grep -rn 'DEFAULT_TIERS' .
 | `os.getenv("REDIS_URL", …)` or-chain (from the old template) | delete the chain; declare `storage.redis_url` in quota-config.json (or `QUOTA_REDIS_URL`). The library validates it and refuses with QUOTA-CFG-001 naming both sources. |
 | `os.getenv("REDIS_PASSWORD")` | `storage.redis_password` / `QUOTA_REDIS_PASSWORD`. A declared field beats a URL-embedded password; both-set-differing logs a warning. |
 | `redis://localhost:6379/0` as a default | delete — an invented endpoint. Local dev declares its localhost explicitly. |
-| `tiers = load_tiers(config) or DEFAULT_TIERS` | `tiers = load_tiers(config)` — a missing `tiers` array is fatal (QUOTA-CFG-004). `DEFAULT_TIERS` survives only as an explicit test/dev opt-in. |
+| `tiers = load_tiers(config) or DEFAULT_TIERS` | `tiers = load_tiers(config)` — a missing `tiers` array is fatal (QUOTA-CFG-004). Since 0.7.0 `DEFAULT_TIERS` refuses every use (QUOTA-CFG-004) — declare tiers in your own config. |
 
 ## The Stripe secret rename (silent-money failure signature)
 

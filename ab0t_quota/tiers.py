@@ -1,106 +1,94 @@
-"""Default tier definitions for the ab0t platform.
+"""The library ships NO tier catalog (0.7.0).
 
-Services import DEFAULT_TIERS as a starting point. These can be overridden
-per-deployment via the TierRegistry or by loading from a config endpoint.
+Tiers are your policy: which tiers exist, what each allows, what each costs. Declare them once in
+your own ``quota-config.json`` (``"tiers": [...]``, see ``quota-config.example.json``) and load them
+with ``load_tiers(load_config())`` — ``setup_quota`` does this for you.
+
+Up to 0.6.10 this module exported ``DEFAULT_TIERS``, a built-in four-tier catalog whose resource keys
+and feature names belonged to one particular service. Nothing in the library used it (a missing
+``tiers`` array is already a startup error, QUOTA-CFG-004), but any service that imported it
+explicitly got another service's limits. In 0.7.0 the name still imports, so no service crashes at
+import time, but USING it in any way (``QuotaEngine(tiers=DEFAULT_TIERS)``, ``DEFAULT_TIERS["free"]``,
+iterating it, ``len()``, ``bool()``) raises ``QuotaConfigError`` naming the fix. It refuses rather
+than shipping a smaller "generic" catalog, because a quiet substitute would change a service's
+limits without anyone noticing.
+
+If you relied on the 0.6.10 values, export them once into your own config:
+see ``migrations/v0.6.10-to-v0.7.0/CLIENT_NOTICE.md``.
 """
 
-from .models.core import TierConfig, TierLimits
+from __future__ import annotations
 
-DEFAULT_TIERS: dict[str, TierConfig] = {
-    "free": TierConfig(
-        tier_id="free",
-        display_name="Free",
-        description="For experimentation and evaluation",
-        sort_order=0,
-        features={"basic_sandboxes", "browser_sessions"},
-        upgrade_url="/billing/upgrade",
-        limits={
-            # Sandbox platform
-            "sandbox.concurrent":       TierLimits(limit=1),
-            "sandbox.monthly_cost":     TierLimits(limit=10.00),
-            "sandbox.gpu_instances":    TierLimits(limit=0),
-            "sandbox.browser_sessions": TierLimits(limit=2),
-            "sandbox.desktop_sessions": TierLimits(limit=0),
-            # Resource service
-            "resource.cpu_cores":       TierLimits(limit=4),
-            "resource.allocations":     TierLimits(limit=3),
-            # Auth
-            "auth.users_per_org":       TierLimits(limit=5),
-            "auth.teams_per_org":       TierLimits(limit=2),
-            "auth.api_keys_per_org":    TierLimits(limit=10),
-            # API rate limits
-            "api.requests_per_hour":    TierLimits(limit=1000),
-        },
-    ),
-    "starter": TierConfig(
-        tier_id="starter",
-        display_name="Starter",
-        description="For small teams getting started",
-        sort_order=1,
-        features={"basic_sandboxes", "browser_sessions", "desktop_sessions", "api_access"},
-        upgrade_url="/billing/upgrade",
-        default_per_user_fraction=0.5,  # one user can take at most half the org quota
-        limits={
-            "sandbox.concurrent":       TierLimits(limit=5),
-            "sandbox.monthly_cost":     TierLimits(limit=100.00),
-            "sandbox.gpu_instances":    TierLimits(limit=1),
-            "sandbox.browser_sessions": TierLimits(limit=10),
-            "sandbox.desktop_sessions": TierLimits(limit=5),
-            "resource.cpu_cores":       TierLimits(limit=32),
-            "resource.allocations":     TierLimits(limit=20),
-            "auth.users_per_org":       TierLimits(limit=25),
-            "auth.teams_per_org":       TierLimits(limit=10),
-            "auth.api_keys_per_org":    TierLimits(limit=50),
-            "api.requests_per_hour":    TierLimits(limit=10_000),
-        },
-    ),
-    "pro": TierConfig(
-        tier_id="pro",
-        display_name="Pro",
-        description="For growing teams with production workloads",
-        sort_order=2,
-        features={
-            "basic_sandboxes", "browser_sessions", "desktop_sessions",
-            "api_access", "gpu_access", "audit_logs", "priority_support",
-        },
-        upgrade_url="/billing/upgrade",
-        default_per_user_fraction=0.4,  # at most 40% of org quota per user
-        limits={
-            "sandbox.concurrent":       TierLimits(limit=25),
-            "sandbox.monthly_cost":     TierLimits(limit=1000.00),
-            "sandbox.gpu_instances":    TierLimits(limit=5),
-            "sandbox.browser_sessions": TierLimits(limit=50),
-            "sandbox.desktop_sessions": TierLimits(limit=25),
-            "resource.cpu_cores":       TierLimits(limit=256),
-            "resource.allocations":     TierLimits(limit=100),
-            "auth.users_per_org":       TierLimits(limit=100),
-            "auth.teams_per_org":       TierLimits(limit=50),
-            "auth.api_keys_per_org":    TierLimits(limit=200),
-            "api.requests_per_hour":    TierLimits(limit=50_000),
-        },
-    ),
-    "enterprise": TierConfig(
-        tier_id="enterprise",
-        display_name="Enterprise",
-        description="Custom limits, SLA, dedicated support",
-        sort_order=3,
-        features={
-            "basic_sandboxes", "browser_sessions", "desktop_sessions",
-            "api_access", "gpu_access", "audit_logs", "priority_support",
-            "sso", "custom_roles", "sla", "dedicated_support",
-        },
-        limits={
-            "sandbox.concurrent":       TierLimits(limit=None),  # unlimited
-            "sandbox.monthly_cost":     TierLimits(limit=None),
-            "sandbox.gpu_instances":    TierLimits(limit=50),
-            "sandbox.browser_sessions": TierLimits(limit=None),
-            "sandbox.desktop_sessions": TierLimits(limit=None),
-            "resource.cpu_cores":       TierLimits(limit=1000),
-            "resource.allocations":     TierLimits(limit=500),
-            "auth.users_per_org":       TierLimits(limit=10_000),
-            "auth.teams_per_org":       TierLimits(limit=500),
-            "auth.api_keys_per_org":    TierLimits(limit=1000),
-            "api.requests_per_hour":    TierLimits(limit=100_000),
-        },
-    ),
-}
+from collections.abc import Mapping
+from typing import Any, NoReturn
+
+from .errors import QuotaConfigError
+
+__all__ = ["DEFAULT_TIERS", "is_retired_tier_catalog", "refuse_retired_tier_catalog"]
+
+_REMEDY = (
+    'declare your tiers in YOUR quota-config.json ("tiers": [ {"tier_id": ..., "limits": {...}} ]) '
+    "and pass tiers=load_tiers(config) (setup_quota does this). ab0t_quota.tiers.DEFAULT_TIERS was "
+    "retired in 0.7.0; if you relied on its 0.6.10 values, export them into your config once — see "
+    "migrations/v0.6.10-to-v0.7.0/CLIENT_NOTICE.md in the ab0t-quota repository."
+)
+
+
+def _refusal() -> QuotaConfigError:
+    return QuotaConfigError(
+        name="tier catalog", config_key="tiers", code="QUOTA-CFG-004",
+        state="ab0t_quota.tiers.DEFAULT_TIERS used — retired in 0.7.0 (the library ships no tiers)",
+        env_names=(),
+        previously=("0.6.10 and earlier: a built-in four-tier catalog written for one particular "
+                    "service, which would have been enforced as YOUR limits."),
+        remedy=_REMEDY,
+        docs_anchor="tiers",
+    )
+
+
+class _RetiredTierCatalog(Mapping):
+    """Placeholder bound to the old ``DEFAULT_TIERS`` name. Importing it works; any read raises
+    ``QuotaConfigError`` (QUOTA-CFG-004) with the fix. ``repr()`` is safe (logs never crash)."""
+
+    __slots__ = ()
+
+    def _refuse(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+        raise _refusal()
+
+    # The three abstract Mapping methods: every mixin (get/keys/items/values/__contains__)
+    # goes through them, so every read path refuses.
+    __getitem__ = _refuse
+    __iter__ = _refuse
+    __len__ = _refuse
+    # Explicit so the common reads refuse even if a caller bypasses the mixins.
+    get = _refuse
+    keys = _refuse
+    items = _refuse
+    values = _refuse
+    __contains__ = _refuse
+    __bool__ = _refuse
+
+    def __eq__(self, other: object) -> bool:
+        return other is self
+
+    __hash__ = object.__hash__
+
+    def __repr__(self) -> str:
+        return ("<ab0t_quota.tiers.DEFAULT_TIERS: retired in 0.7.0 — declare tiers in your "
+                "quota-config.json>")
+
+
+#: Retired (0.7.0). Importable; any use raises QuotaConfigError (QUOTA-CFG-004) naming the fix.
+DEFAULT_TIERS: Mapping = _RetiredTierCatalog()
+
+
+def is_retired_tier_catalog(obj: Any) -> bool:
+    """True for the retired ``DEFAULT_TIERS`` placeholder."""
+    return isinstance(obj, _RetiredTierCatalog)
+
+
+def refuse_retired_tier_catalog(obj: Any) -> None:
+    """Raise QuotaConfigError (QUOTA-CFG-004) if ``obj`` is the retired placeholder. The engine
+    calls this at construction, so the refusal happens at startup, not at the first quota check."""
+    if is_retired_tier_catalog(obj):
+        raise _refusal()

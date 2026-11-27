@@ -245,11 +245,11 @@ GET /billing/{org_id}/balance
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `BILLING_SERVICE_URL` | Yes | Billing service URL |
-| `BILLING_SERVICE_API_KEY` | Yes | API key for billing service |
-| `PAYMENT_SERVICE_URL` | Yes | Payment service URL |
-| `PAYMENT_SERVICE_API_KEY` | Yes | API key for payment service |
-| `SNS_LIFECYCLE_TOPIC_ARN` | Yes | SNS topic for lifecycle events |
+| `BILLING_SERVICE_URL` | No (default: the production billing URL) | Billing service URL (read by the library since 0.7.0; deprecated alias `AB0T_MESH_BILLING_URL`) |
+| `BILLING_SERVICE_API_KEY` | Yes | API key for billing service (printed by `authsetup connect billing`; deprecated alias `AB0T_MESH_BILLING_API_KEY`) |
+| `PAYMENT_SERVICE_URL` | No (default: the production payment URL) | Payment service URL (deprecated alias `AB0T_MESH_PAYMENT_URL`) |
+| `PAYMENT_SERVICE_API_KEY` | Yes | API key for payment service (deprecated alias `AB0T_MESH_PAYMENT_API_KEY`) |
+| `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN` | No (0.7.0) | Optional SNS topic for lifecycle events. Without one, events go to billing over HTTPS with `BILLING_SERVICE_API_KEY`. The legacy `SNS_LIFECYCLE_TOPIC_ARN` still resolves (deprecated) |
 | `AWS_ENDPOINT_URL` | Dev only | LocalStack endpoint |
 | `AWS_REGION` | No | AWS region (default: from topic ARN) |
 

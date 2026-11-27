@@ -190,11 +190,12 @@ async def handle_subscription_invoice_paid(
     try:
         resp = await billing_client.apply_credit_grant(
             org_id=org_id,
-            amount=float(grant.amount_per_period),
+            # 0.7.0: exact Decimals (the client sends them as JSON strings) — was float().
+            amount=grant.amount_per_period,
             destination=grant.destination.value,
             lifecycle=grant.lifecycle.value,
             idempotency_key=idempotency_key,
-            rollover_max=float(grant.rollover_max_periods * grant.amount_per_period)
+            rollover_max=(grant.rollover_max_periods * grant.amount_per_period)
                           if grant.rollover_max_periods is not None else None,
             reason=f"subscription_invoice_paid:{tier_id}",
             source=invoice_id,

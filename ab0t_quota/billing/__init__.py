@@ -26,7 +26,9 @@ from .clients import (
     ReserveOutcome, ReserveResult, CommitOutcome, CommitResult,
 )
 from .models import RecordUsageRequest, UsageMetadata
-from .lifecycle import LifecycleEmitter
+# 0.7.0: exact money helpers (ab0t_quota.money) — amounts are Decimals, never floats.
+from ..money import MoneyError, cost_for, format_money, parse_money, to_money
+from .lifecycle import LifecycleDependencyError, LifecycleEmitter
 from .funds_events import (
     DispatchResult,
     FundsEvent,
@@ -89,7 +91,13 @@ __all__ = [
     "parse_funds_event",
     "RecordUsageRequest",
     "UsageMetadata",
+    "MoneyError",
+    "cost_for",
+    "format_money",
+    "parse_money",
+    "to_money",
     "LifecycleEmitter",
+    "LifecycleDependencyError",
     "BudgetChecker",
     "PricingAmbiguousError",
     "PricingNotDeclaredError",

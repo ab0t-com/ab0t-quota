@@ -41,6 +41,8 @@ Tag format is mandatory `vMAJOR.MINOR.PATCH` (or `vX.Y.Z-rcN`). The script abort
 6. **Internal-only content** — warns on new files under `dev/` or containing `CONFIDENTIAL`, `INTERNAL ONLY`, `DO NOT DISTRIBUTE`, `PROPRIETARY`, `Customer:`, `Revenue:`, `MRR:`, `ARR:`.
 7. **Customer name leakage** — fails on names from the allowlist in `scripts/pre-publish.sh:243`. Add real customer names as you sign them.
 8. **.gitignore sanity** — `.env`, `*.pem`, `*.key`, `credentials.json`, `secrets.json` are all ignored AND not tracked.
+9. **Tracked-but-ignored** — no tracked file is matched by `.gitignore`.
+10. **Packaging gate** — `scripts/packaging-gate.sh`, when a tag is published (`push.sh` sets `PRE_PUBLISH_TAG`) or with `PACKAGING_GATE=1`: builds the wheel from `HEAD`, installs it into a FRESH venv per install shape (no extra, `[billing]`, `[all]`) and runs `scripts/packaging_probe.py` in each — import the package and construct a `QuotaEngine`; for `[billing]` / `[all]` a `ResourceMeter` on an SNS `LifecycleEmitter` (needs `boto3`) and the billing router's dependencies; for `[all]` `aioboto3`; with no extra, an SNS topic must be refused at construction. It needs your package index (it installs the dependencies). This is the only check that sees what a client's install has — 0.6.10 passed every test in a full dev venv while `httpx` (core) and `boto3` (`[billing]`) were undeclared. Run it alone: `bash scripts/packaging-gate.sh`.
 
 A failure exits non-zero with the offending file/line — fix and re-run.
 
@@ -69,7 +71,8 @@ The script's idempotency rules (see top of `push.sh`):
 | File | Purpose |
 |---|---|
 | `scripts/push.sh` | The single command users run |
-| `scripts/pre-publish.sh` | The gate — runs the 8 checks above |
+| `scripts/pre-publish.sh` | The gate — runs the checks above |
+| `scripts/packaging-gate.sh` + `scripts/packaging_probe.py` | Check 10: wheel → fresh venv per install shape → probe |
 | `scripts/install-hooks.sh` | Installs `.git/hooks/pre-push` so the gate also fires on plain `git push` |
 | `pyproject.toml` | Authoritative version |
 | `ab0t_quota/__init__.py` | Mirror version (must match pyproject) |

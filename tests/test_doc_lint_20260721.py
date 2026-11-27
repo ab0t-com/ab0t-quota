@@ -80,8 +80,12 @@ def test_fragment_exemption_list_frozen():
             for i, line in enumerate(f.read_text().splitlines(), 1):
                 if "doc-exec: fragment" in line:
                     hits.append(str(f.relative_to(REPO)))
+    # 0.7.0: +2 README.md markers — both SINGLE-FEATURE snippets (one tier's `default_limits`;
+    # the `pricing.products.<p>.funding_sources` block); the complete executable config is quota-config.example.json.
     assert sorted(hits) == [
         "BILLING_MODELS_GUIDE.md",
+        "README.md",
+        "README.md",
         "README.md",
         "Skills/quota-paid-tier-onboarding/references/billing-models-guide.md",
         "Skills/quota-tier-management/references/config-schema.md",

@@ -331,9 +331,7 @@ def resolve_dependencies(config: Optional[Mapping[str, Any]], *, mode: str = "lo
                             "billing service under your name. This version will not invent "
                             "policy."),
                 remedy=('add a "tiers" array to quota-config.json (see '
-                        'quota-config.example.json). For tests/local dev only: '
-                        'ab0t_quota.tiers.DEFAULT_TIERS may be passed explicitly to '
-                        'QuotaEngine(tiers=...).'),
+                        'quota-config.example.json). The library ships no tier catalog.'),
                 docs_anchor="tiers",
             )
         rows["tiers"] = Resolved(

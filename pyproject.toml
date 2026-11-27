@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ab0t-quota"
-version = "0.6.10"
+version = "0.7.0"
 description = "Shared quota, rate-limit, and tier enforcement for ab0t platform services"
 requires-python = ">=3.11"
 license = {text = "Proprietary"}
@@ -13,6 +13,9 @@ dependencies = [
     "redis>=5.0",
     "pydantic>=2.0",
     "fastapi>=0.100",
+    # 0.7.0: httpx is a CORE dependency — `import ab0t_quota` always imports the bridge client, which needs it
+    # (0.6.10 declared it only in extras, so a plain install could not be imported).
+    "httpx>=0.24",
 ]
 
 [project.urls]
@@ -29,11 +32,19 @@ Repository = "https://github.com/ab0t-com/ab0t-quota"
 # structlog-style kwargs (logger.info("event", key=value)). The previous
 # try/except fallback to stdlib logging raised TypeError on those kwargs;
 # making structlog a hard dep on the billing extra removes that footgun.
-billing = ["httpx>=0.24", "jinja2>=3.0", "stripe>=7,<8", "structlog>=23.1"]
+#
+# 'boto3' (0.7.0) is the SNS client of the lifecycle transport (billing/lifecycle.py imports it
+# when an SNS lifecycle topic is configured). 0.6.10's billing extra did not include it, so a
+# client metering over SNS with only [billing] lost every lifecycle event ("No module named
+# 'boto3'", a warning). The publisher uses only boto3.client("sns", region_name=, endpoint_url=)
+# and publish(TopicArn=, Message=, MessageAttributes=), present in every boto3 1.x; the floor is
+# a release line that supports the Pythons this library supports. The emitter now also refuses
+# at construction when a topic is configured and boto3 cannot be imported.
+billing = ["httpx>=0.24", "jinja2>=3.0", "stripe>=7,<8", "structlog>=23.1", "boto3>=1.28"]
 webhooks = ["httpx>=0.24"]
 dynamo = ["aioboto3>=12.0"]
-all = ["httpx>=0.24", "aioboto3>=12.0", "jinja2>=3.0", "stripe>=7,<8", "structlog>=23.1"]
-dev = ["pytest", "pytest-asyncio", "fakeredis[lua]", "httpx", "stripe>=7,<8", "structlog>=23.1"]
+all = ["httpx>=0.24", "aioboto3>=12.0", "jinja2>=3.0", "stripe>=7,<8", "structlog>=23.1", "boto3>=1.28"]
+dev = ["pytest", "pytest-asyncio", "fakeredis[lua]", "httpx", "stripe>=7,<8", "structlog>=23.1", "boto3>=1.28"]
 
 [tool.setuptools.packages.find]
 include = ["ab0t_quota*"]

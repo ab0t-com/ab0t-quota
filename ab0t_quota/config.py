@@ -160,8 +160,7 @@ def load_tiers(config: Optional[dict] = None) -> dict[str, TierConfig]:
                   else "quota-config: key absent",
             env_names=(),
             remedy=('add a "tiers" array to quota-config.json (see '
-                    'quota-config.example.json). For tests/local dev only: '
-                    'ab0t_quota.tiers.DEFAULT_TIERS may be passed explicitly.'),
+                    'quota-config.example.json). The library ships no tier catalog.'),
             docs_anchor="tiers",
         )
 
@@ -196,7 +195,9 @@ def load_tiers(config: Optional[dict] = None) -> dict[str, TierConfig]:
         }
         # Pass billing fields through only if declared in the config; lets
         # Pydantic apply its own defaults (capacity_only / None) otherwise.
-        for billing_field in ("billing_model", "price", "credit_grant", "initial_credit"):
+        # `default_limits` (0.7.0): the tier's money caps, sent to billing on tier changes.
+        for billing_field in ("billing_model", "price", "credit_grant", "initial_credit",
+                              "default_limits"):
             if billing_field in tier_data:
                 tier_kwargs[billing_field] = tier_data[billing_field]
 
@@ -279,15 +280,16 @@ def load_enforcement(config: Optional[dict] = None) -> EnforcementConfig:
 
     Mirrors the Go runtime's `Cfg.Enforcement`. Unknown keys are ignored;
     missing keys take their documented defaults (enabled=True, shadow_mode=False,
-    global_kill_switch=False, unknown_bundle='deny'). This is the seam that
-    carries the three documented knobs from `quota-config.json` into the engine
-    (previously they were read and only logged — QP-01).
+    global_kill_switch=False, unknown_bundle='deny', allow_unknown_tier=False). This
+    is the seam that carries the documented knobs from `quota-config.json` into the
+    engine (previously they were read and only logged — QP-01). 0.7.0 adds
+    `allow_unknown_tier` (the Go runtime's opt-out of the same name).
     """
     raw = (config or {}).get("enforcement", {}) or {}
     if not isinstance(raw, dict):
         logger.warning("enforcement must be an object, got %s — using defaults", type(raw).__name__)
         raw = {}
-    allowed = {"enabled", "shadow_mode", "global_kill_switch", "unknown_bundle"}
+    allowed = {"enabled", "shadow_mode", "global_kill_switch", "unknown_bundle", "allow_unknown_tier"}
     filtered = {k: v for k, v in raw.items() if k in allowed}
     try:
         return EnforcementConfig(**filtered)

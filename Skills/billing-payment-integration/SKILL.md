@@ -84,7 +84,7 @@ async def create_checkout(request: Request, plan_id: str, user: AuthenticatedUse
 
 # Authenticated — top up balance
 @app.post("/api/payments/topup")
-async def create_topup(request: Request, user: AuthenticatedUser, amount: float = Body(...)):
+async def create_topup(request: Request, user: AuthenticatedUser, amount: Decimal = Body(...)):  # money is never a float
     base = str(request.base_url).rstrip("/")
     return await payment_client.create_topup_session(
         user.org_id, amount,

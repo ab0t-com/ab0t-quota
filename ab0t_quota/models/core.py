@@ -14,7 +14,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Literal, Optional
 from datetime import datetime, timezone
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 try:  # pragma: no cover - structlog optional at import time
     import structlog  # type: ignore
@@ -182,6 +182,8 @@ class EnforcementConfig(BaseModel):
                             'shadow_would_deny' (rollout-safe; never hard-enforces).
       - unknown_bundle:     'deny' (fail closed) or 'allow_warn'; forced to
                             'allow_warn' while shadow_mode is on. Always loud.
+      - allow_unknown_tier: (0.7.0) false = a tier provider failure fails closed;
+                            true = admitted unlimited, reason 'tier_unresolved', loud.
     """
     enabled: bool = Field(default=True)
     shadow_mode: bool = Field(default=False)
@@ -199,6 +201,14 @@ class EnforcementConfig(BaseModel):
     #   enforce: increment refuses over-limit — ONLY for a consumer that has
     #            verified it increments BEFORE provisioning (rare).
     legacy_increment: Literal["count_and_alert", "enforce"] = Field(default="count_and_alert")
+    # 0.7.0 — the opt-out for the fail-closed unresolved-tier default (same key and meaning as the
+    # Go runtime's enforcement.allow_unknown_tier). By default, when the tier provider RAISES at an
+    # admission gate (check() / acquire()), the error propagates and the request fails closed (the
+    # middleware answers 503). With true, a provider failure — or a blank tier id — is admitted
+    # WITHOUT a limit (decision UNLIMITED, reason 'tier_unresolved'), loudly. A resolved tier id that
+    # is not in the config is still 'tier_not_in_config' (denied) either way. Leave it false wherever
+    # admitted work costs money.
+    allow_unknown_tier: bool = Field(default=False)
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +512,24 @@ class TierConfig(BaseModel):
                     "When present without `credit_grant`, synthesizes a "
                     "signup-trigger persistent grant to credit_balance.",
     )
+
+    # 0.7.0: the tier's default MONEY caps, sent to billing as `default_limits` whenever the
+    # library sets an org's tier. Validated at load (see ab0t_quota/billing_options.py).
+    default_limits: Optional[dict] = Field(
+        default=None,
+        description="Optional default money caps for orgs on this tier, in USD: "
+                    "{\"daily_limit\": n, \"monthly_limit\": n} (each > 0, or null to clear a "
+                    "cap a previous tier set). Sent to billing with every tier change the "
+                    "library makes. Absent = billing's account limits are left untouched.",
+    )
+
+    @field_validator("default_limits")
+    @classmethod
+    def _validate_default_limits(cls, value):
+        if value is None:
+            return None
+        from ..billing_options import validate_default_limits
+        return validate_default_limits(value, where="default_limits")
 
     def get_limit(self, resource_key: str) -> TierLimits:
         """Get limits for a resource, defaulting to unlimited if not defined."""

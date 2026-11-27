@@ -40,8 +40,8 @@ contacting nothing, dev/CI; same effect as `AB0T_QUOTA_OFFLINE=true`),
 | `redis_durability_confirmed` | bool | `false` | Operator assertion: does not evict, for a Redis whose `CONFIG` is unreadable. Never overrides an observed `allkeys-*` policy |
 | `redis_scripting_confirmed` | bool | `false` | Operator assertion for when the `SCRIPT` command is unavailable/denied while `EVAL` works (D-73). A script the server *rejected* — recognised by the `compil` substring of the server's error, case-insensitive: a disclosed HEURISTIC (real Redis/Valkey emit "Error compiling script"), not an exact match — is never overridable; an unproven script fails CLOSED at first acquire |
 | `ddb_pitr_confirmed` | bool | `false` | Operator assertion where the control plane cannot report PITR (e.g. DynamoDB Local) |
-| `keyspace_version` | int | `1` | Counter key shape: `1` (today's `quota:…`) or `2` (service-scoped). **Absent = v1; an existing consumer changing nothing is unaffected.** Declaring 2 today is refused until the setup wiring lands — see `docs/keyspace.md` |
-| `keyspace_dual_write` | bool | `false` | Maintain both key shapes during a v1→v2 migration. Same wiring status as `keyspace_version` — see `docs/keyspace.md` |
+| `keyspace_version` | int | `1` | Counter key shape: `1` (today's `quota:…`) or `2` (service-scoped). **Absent = v1; an existing consumer changing nothing is unaffected.** `2` requires `service_name`; `setup_quota` consumes it in local/byo_redis mode (bridge mode refuses it, QUOTA-CFG-006). Changing it is a migration — see `docs/keyspace.md` |
+| `keyspace_dual_write` | bool | `false` | Maintain both key shapes during a v1→v2 migration (same mode rules as `keyspace_version`) — see `docs/keyspace.md` |
 
 The `storage` block is STRICT: an unknown or mistyped key is a QUOTA-CFG-006
 startup refusal (see `docs/error-codes.md` in the library), never silently
@@ -93,6 +93,10 @@ Each tier object:
 | `features` | string[] | no | Feature flags: `gpu_access`, `sso`, etc. |
 | `upgrade_url` | string | no | URL shown in 429 responses |
 | `limits` | object | yes | `resource_key` → limit value or limit object |
+| `default_limits` | object | no | 0.7.0: default money caps for orgs on this tier, USD — `{"daily_limit": 5, "monthly_limit": 50}`. Each > 0, or `null` to clear a cap a lower tier set. Sent to billing whenever the library sets an org's tier. `0` / unknown keys are refused at startup (QUOTA-CFG-006). Absent = account limits untouched |
+
+The library ships **no** tier catalog (since 0.7.0 `ab0t_quota.tiers.DEFAULT_TIERS` refuses every
+use with QUOTA-CFG-004) — every tier comes from this array.
 
 ### Limit values
 
@@ -122,11 +126,27 @@ Object form (with thresholds):
 | `stripe_price_to_tier` | object | Maps Stripe price IDs to tier IDs |
 | `downgrade_grace_period_days` | int | Days before over-limit resources are stopped |
 | `payment_failure_grace_period_days` | int | Days before tier downgrade on payment failure |
+| `cost_resource_key` | string | Accumulator the lifecycle emitter increments with each stopped resource's cost (monthly-cost cap). Since 0.7.0 NOT needed to get the emitter — it is wired whenever a billing API key is set |
+| `lifecycle` | bool | 0.7.0: `false` = do not wire the lifecycle emitter (default: wired when billing is configured) |
+
+### pricing.products.&lt;product&gt;.funding_sources (0.7.0)
+
+Which of billing's money buckets may pay for a product: any of `balance` (paid cash),
+`subscription_credit`, `credit_balance` (granted / promotional credit). `ResourceMeter` and
+`BudgetChecker` send it on every reserve for that product. Absent = every bucket. Unknown values,
+duplicates and an empty list are refused at startup (QUOTA-CFG-006).
+
+### Billing / payment env vars (0.7.0)
+
+`BILLING_SERVICE_API_KEY`, `PAYMENT_SERVICE_API_KEY`, `BILLING_SERVICE_URL`, `PAYMENT_SERVICE_URL`
+(the names `authsetup connect billing|payment` prints) win over the deprecated
+`AB0T_MESH_{BILLING,PAYMENT}_API_KEY` / `AB0T_MESH_{BILLING,PAYMENT}_URL`; `AB0T_MESH_API_KEY` is the
+last fallback for the keys.
 
 ## enforcement
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | bool | `true` | Master switch — false means log-only (shadow mode) |
-| `shadow_mode` | bool | `false` | Log denials but don't block (for rollout) |
-| `global_kill_switch` | bool | `false` | Emergency: disable all quota checks |
+| `enabled` | bool | `true` | Master switch — false = every check returns ALLOW without computing usage (reason `enforcement_disabled`); counters still track |
+| `shadow_mode` | bool | `false` | Log denials but don't block (for rollout) — a would-deny becomes `SHADOW_ALLOW` |
+| `global_kill_switch` | bool | `false` | Emergency HALT (fail closed): every check/acquire is DENIED (reason `global_kill_switch`). NOT a way to turn quota off — use `enabled: false` for that |

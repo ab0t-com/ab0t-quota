@@ -27,13 +27,29 @@ import json
 import logging
 import os
 import urllib.parse
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol
+from typing import Annotated, Any, Callable, Optional, Protocol
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+from pydantic import BeforeValidator
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ..models.core import TierConfig
+from ..money import parse_money
+
+
+def _wire_amount(value: Any) -> Decimal:
+    """A money field of a request this router SERVES (0.7.0): a JSON string or number that is an
+    exact amount with at most 6 decimal places; anything else is a 422. A JSON number arrives as a
+    float — it is read through its shortest text, never Decimal(float)."""
+    if isinstance(value, float) and not isinstance(value, bool):
+        value = str(value)
+    return parse_money(value, name="amount")
+
+
+#: The top-up amount: exact (Decimal), JSON string or number (0.7.0; was a float).
+_TopupAmount = Annotated[Decimal, BeforeValidator(_wire_amount)]
 from .clients import (
     BillingServiceClient,
     BillingServiceError,
@@ -331,7 +347,7 @@ def create_billing_router(
             ),
         )
         async def create_topup(request: Request, user=Depends(auth_admin),
-                               amount: float = Body(..., gt=0, le=10000, embed=True)):
+                               amount: _TopupAmount = Body(..., gt=0, le=10000, embed=True)):
             try:
                 base = str(request.base_url).rstrip("/")
                 return await payment.create_topup_session(
@@ -581,7 +597,8 @@ def create_billing_router(
 
                 if org_id and tier_id:
                     try:
-                        await billing.set_tier(org_id, tier_id, reason="checkout_complete")
+                        await billing.set_tier(org_id, tier_id, reason="checkout_complete",
+                                               **_tier_default_limits_kwargs(tier_registry, tier_id))
                         resp["tier_synced"] = True
                     except Exception as e:
                         logger.warning("tier_sync_failed org=%s error=%s", org_id, e)
@@ -970,7 +987,9 @@ def create_billing_router(
                                 )
                                 if tid:
                                     try:
-                                        await billing.set_tier(org_id, tid, reason="webhook_fallback")
+                                        await billing.set_tier(
+                                            org_id, tid, reason="webhook_fallback",
+                                            **_tier_default_limits_kwargs(tier_registry, tid))
                                     except Exception:
                                         pass
                             try:
@@ -1004,6 +1023,17 @@ def create_billing_router(
 # Tolerant of partial / missing nested structure (Stripe's
 # previous_attributes only carries CHANGED fields, not the whole sub).
 # ---------------------------------------------------------------------------
+
+def _tier_default_limits_kwargs(tier_registry, tier_id) -> dict:
+    """0.7.0: ``{"default_limits": {...}}`` when the client's tier declares money caps
+    (``tiers[].default_limits``, validated at load), else ``{}`` — so a tier without them sends
+    exactly the 0.6.10 request and billing leaves the account's limits alone."""
+    if not tier_registry or not tier_id:
+        return {}
+    tier = tier_registry.get(tier_id)
+    declared = getattr(tier, "default_limits", None) if tier is not None else None
+    return {"default_limits": dict(declared)} if declared else {}
+
 
 def _extract_subscription_price_id(sub):
     """Pull the current price_id from a Stripe subscription object.

@@ -1,6 +1,6 @@
 ---
 name: quota-troubleshooting
-description: Diagnose and fix ab0t-quota issues in production. Use when debugging false denials (user blocked but shouldn't be), counter drift (gauge shows wrong count), tier not updating after payment, Redis connection issues, DynamoDB persistence failures, reconciliation problems, alert spam, or customers reporting incorrect quota limits. Also use for operational tasks like manual counter reset, forced tier change, emergency kill switch, and quota system health checks.
+description: Diagnose and fix ab0t-quota issues in production. Use when debugging false denials (user blocked but shouldn't be), counter drift (gauge shows wrong count), tier not updating after payment, Redis connection issues, DynamoDB persistence failures, reconciliation problems, alert spam, or customers reporting incorrect quota limits. Also use for operational tasks like manual counter reset, forced tier change, emergency stop-enforcing vs global kill switch, and quota system health checks.
 ---
 
 # Quota Troubleshooting
@@ -142,22 +142,26 @@ Common causes:
 
 If DynamoDB persistence fails, Redis-only mode continues (degraded, loudly). If Redis is unreachable or fails a startup machine-check (topology/eviction/scripting/version, D-71…D-74), `setup_quota` refuses to start — since 0.6.1 enforcement fails CLOSED and is never silently skipped.
 
-## Emergency Kill Switch
+## Emergency: stop enforcing, or halt everything
 
-Disable all quota enforcement immediately:
+Two different levers — they do OPPOSITE things:
 
-```bash
-# Option 1: Environment variable (requires restart)
-QUOTA_ENFORCEMENT_ENABLED=false
-
-# Option 2: Config file (requires restart)
-# Set enforcement.global_kill_switch = true in quota-config.json
-
-# Option 3: Redis flag (no restart, checked on every request if implemented)
-redis-cli SET quota:global:kill_switch 1
+```jsonc
+// quota-config.json (takes effect on restart)
+"enforcement": {
+  "enabled": false,             // STOP ENFORCING: every check returns ALLOW (reason "enforcement_disabled")
+  "shadow_mode": true,          // softer: compute decisions, log would-denies, but allow
+  "global_kill_switch": false   // true = HALT: every check and acquire is DENIED (reason "global_kill_switch")
+}
 ```
 
-Counter tracking continues even when enforcement is off (for dashboards and reporting).
+- To let traffic through during a quota incident: `enabled: false` (or `shadow_mode: true`).
+- `global_kill_switch: true` is a fail-closed emergency stop (e.g. halt all paid work) —
+  setting it to "turn quota off" blocks every user.
+- There is no environment variable or Redis flag that toggles enforcement; change the config.
+
+Counter tracking continues when enforcement is off (increments/decrements are not gated by
+`enabled`), so dashboards stay accurate.
 
 ## Health Check
 

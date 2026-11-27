@@ -308,7 +308,7 @@ curl http://localhost:8020/api/quotas/tiers
 # Catalog publish landed in billing
 curl -H "X-API-Key: $AB0T_MESH_API_KEY" \
   "https://billing.service.ab0t.com/billing/$AB0T_CONSUMER_ORG_ID/tier/limits?service=<your-service>"
-# Should return SANDBOX's actual limits (not library DEFAULT_TIERS)
+# Should return YOUR service's declared limits (the library ships no tiers since 0.7.0)
 
 # Bridge endpoint (proves billing's per-service engine is wired)
 curl -X POST -H "X-API-Key: $AB0T_MESH_API_KEY" \
@@ -411,9 +411,10 @@ BILLING_SERVICE_API_KEY=<billing's mesh key>
 For local docker-compose with LocalStack, set these in the appropriate `.env.local`:
 
 ```bash
-# Library-internal overrides — local dev only
-AB0T_MESH_BILLING_URL=http://host.docker.internal:8002
-AB0T_MESH_PAYMENT_URL=http://host.docker.internal:8005
+# Overrides — local dev only (0.7.0 names; AB0T_MESH_{BILLING,PAYMENT}_URL still work, deprecated)
+BILLING_SERVICE_URL=http://host.docker.internal:8002
+PAYMENT_SERVICE_URL=http://host.docker.internal:8005
+# Optional: without a topic, lifecycle events go to billing over HTTPS (0.7.0)
 AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:resource-lifecycle
 AWS_ENDPOINT_URL=http://host.docker.internal:4566   # LocalStack
 DYNAMODB_ENDPOINT=http://host.docker.internal:8000  # DynamoDB Local

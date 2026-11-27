@@ -283,8 +283,8 @@ async def grant_credit_on_signup(event):
         initial_credits=load_initial_credits_from_quota_config(),
         tier_provider=engine._tier_provider,
         redis=engine.redis,
-        billing_url=os.getenv("AB0T_MESH_BILLING_URL"),
-        billing_api_key=os.getenv("AB0T_MESH_BILLING_API_KEY"),
+        billing_url=os.getenv("BILLING_SERVICE_URL", "https://billing.service.ab0t.com"),
+        billing_api_key=os.getenv("BILLING_SERVICE_API_KEY"),   # printed by `authsetup connect billing`
     )
 ```
 

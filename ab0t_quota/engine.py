@@ -37,6 +37,10 @@ from .providers import TierProvider
 
 logger = logging.getLogger("ab0t_quota")
 
+#: 0.7.0 — QuotaEngine._admission_tier's answer when the tier could not be resolved and
+#: enforcement.allow_unknown_tier is on (never returned when the opt-out is off).
+_TIER_UNRESOLVED = object()
+
 
 class InvalidSettlementCost(ValueError):
     """A settle() cost that is not a finite, non-negative decimal (D-47).
@@ -195,10 +199,14 @@ class QuotaEngine:
             raise QuotaConfigError(
                 name="tier catalog", config_key="tiers", code="QUOTA-CFG-004",
                 state="QuotaEngine(tiers=None) — not supplied", env_names=(),
-                remedy=("pass tiers=load_tiers(config). For tests/local dev only: "
-                        "ab0t_quota.tiers.DEFAULT_TIERS may be passed explicitly."),
+                remedy=("pass tiers=load_tiers(config) — the tiers declared in YOUR "
+                        "quota-config.json (tests: build a dict of TierConfig)."),
                 docs_anchor="tiers",
             )
+        # 0.7.0: the retired built-in catalog placeholder is refused HERE, at
+        # construction (startup), not at the first quota check — never a silent substitute.
+        from .tiers import refuse_retired_tier_catalog
+        refuse_retired_tier_catalog(tiers)  # QuotaConfigError (QUOTA-CFG-004) naming the fix
         self._tiers = tiers
         self._override_loader = override_loader  # async fn(org_id, resource_key) → QuotaOverride | None
         self._alert_manager: Optional[AlertManager] = None
@@ -276,6 +284,34 @@ class QuotaEngine:
             reason=reason,
         )
 
+    async def _admission_tier(self, org_id: str, gate: str, **provider_kwargs):
+        """The org's tier id for an ADMISSION gate (check / acquire), or ``_TIER_UNRESOLVED``.
+
+        0.7.0, ``enforcement.allow_unknown_tier`` (the Go runtime's opt-out, same key):
+          * false (default) — a provider failure PROPAGATES (fail closed; the middleware answers
+            503) and a blank tier id is returned as-is (it then fails as ``tier_not_in_config``),
+            exactly as before;
+          * true — a provider failure or a blank tier id returns ``_TIER_UNRESOLVED``: the caller
+            admits WITHOUT a limit, and this logs a WARNING every time (an opt-out is never silent).
+        A resolved tier id that is not in the config is the caller's ``tier_not_in_config``
+        either way."""
+        try:
+            tier_id = await self._tier_provider.get_tier(org_id, **provider_kwargs)
+        except Exception as e:
+            if not self._enforcement.allow_unknown_tier:
+                raise
+            logger.warning(
+                "tier_unresolved_admitted org=%s gate=%s error=%s — the tier provider failed and "
+                "enforcement.allow_unknown_tier is on: admitted WITHOUT a limit",
+                org_id, gate, type(e).__name__)
+            return _TIER_UNRESOLVED
+        if not tier_id and self._enforcement.allow_unknown_tier:
+            logger.warning(
+                "tier_unresolved_admitted org=%s gate=%s — the tier provider returned no tier and "
+                "enforcement.allow_unknown_tier is on: admitted WITHOUT a limit", org_id, gate)
+            return _TIER_UNRESOLVED
+        return tier_id
+
     async def check(self, request: QuotaCheckRequest, **provider_kwargs) -> QuotaResult:
         """Check whether an org can consume a resource. Does NOT modify counters."""
         # Enforcement knobs (QP-01 / D-15), mirroring the Go engine.
@@ -294,7 +330,13 @@ class QuotaEngine:
             )
 
         resource_def = self._registry.require(request.resource_key)
-        tier_id = await self._tier_provider.get_tier(request.org_id, **provider_kwargs)
+        tier_id = await self._admission_tier(request.org_id, "check", **provider_kwargs)
+        if tier_id is _TIER_UNRESOLVED:
+            # 0.7.0 opt-out (enforcement.allow_unknown_tier): admitted without a limit, loudly.
+            return self._enforcement_short_circuit(
+                request, QuotaDecision.UNLIMITED, reason="tier_unresolved",
+                message="Quota tier could not be resolved; admitted without a limit.",
+            )
         tier = self._tiers.get(tier_id)
         if tier is None:
             # QP-02 / D-14: an unmapped tier id is a CONFIG ERROR — surface it
@@ -474,7 +516,14 @@ class QuotaEngine:
         unlimited / no-limit. If the tier is not in config, treat as unlimited
         here — check() owns the explicit UNKNOWN_TIER denial (D-14); increment must
         not silently deny on a tier lookup miss."""
-        tier_id = await self._tier_provider.get_tier(org_id, **provider_kwargs)
+        try:
+            tier_id = await self._tier_provider.get_tier(org_id, **provider_kwargs)
+        except Exception:
+            # 0.7.0: under enforcement.allow_unknown_tier an unresolved tier has no limit (the
+            # admission gate already logged it — _admission_tier). Default: propagate (fail closed).
+            if not self._enforcement.allow_unknown_tier:
+                raise
+            return None, None
         tier = self._tiers.get(tier_id)
         if tier is None:
             return None, None
@@ -864,9 +913,11 @@ class QuotaEngine:
         # Unknown tier — explicit deny + alert, NOT shadowed (a config error must
         # surface; mirrors check()'s UNKNOWN_TIER, D-14). Never silent-coerce to free.
         # Skipped only when enforcement is disabled (which allows without computing).
+        # 0.7.0: a provider FAILURE propagates (fail closed) unless enforcement.allow_unknown_tier,
+        # which admits it without a limit (loudly — _admission_tier), like the Go runtime.
         if enforce:
-            tier_id = await self._tier_provider.get_tier(org_id, **provider_kwargs)
-            if self._tiers.get(tier_id) is None:
+            tier_id = await self._admission_tier(org_id, "acquire", **provider_kwargs)
+            if tier_id is not _TIER_UNRESOLVED and self._tiers.get(tier_id) is None:
                 logger.error(
                     "tier_not_in_config org=%s tier_id=%r bundle=%s — acquire denied",
                     org_id, tier_id, label,

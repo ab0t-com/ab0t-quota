@@ -20,8 +20,11 @@ that every client used to wire by hand — and each had a silent way to lose mon
   * ``billing.funds_low`` / ``billing.funds_exhausted`` reach your hooks through
     ``meter.handle_billing_event(message)`` with the matching run; with no hook they are logged loudly
     and recorded on ``run.funds_state`` (policy is yours; the library never stops anything itself);
-  * a missing dependency fails at CONSTRUCTION (no billing client, no emitter, billing OFF, no SNS
-    lifecycle topic), never as a silent drop at runtime.
+  * a missing dependency fails at CONSTRUCTION (no billing client, no emitter, billing OFF, no way
+    for events to reach billing — neither an SNS lifecycle topic nor the HTTPS intake), never as a
+    silent drop at runtime;
+  * a product's ``pricing.products.<product>.funding_sources`` (which of billing's buckets may pay)
+    rides every reserve for that product (0.7.0).
 
 Quick start (FastAPI, with setup_quota's emitter)::
 
@@ -68,7 +71,8 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Union
 
-from .clients import BillingServiceError, RefundOutcome, ReserveOutcome
+from ..money import MoneyError, config_money, exact_money, round_money
+from .clients import BillingServiceError, RefundOutcome, ReserveOutcome, validate_funding_sources
 from .funds_events import (
     DispatchResult,
     FundsEvent,
@@ -165,6 +169,15 @@ def _decimal(name: str, value: Any) -> Decimal:
     return out
 
 
+def _money(name: str, value: Any) -> Decimal:
+    """A price/amount the meter will send (0.7.0): exact, at most 6 decimal places (Decimal, str
+    or int; a float still works but is deprecated). Refused at reserve, before any money moves."""
+    try:
+        return exact_money(value, name=name)
+    except MoneyError as e:
+        raise MeterConfigError(str(e))
+
+
 def _required(name: str, value: Any) -> str:
     text = "" if value is None else str(value).strip()
     if not text:
@@ -181,11 +194,20 @@ class PriceBook:
     """Strict prices from quota-config.json's ``pricing`` section — same rules as the Go
     ``meter.PriceBook``. Build it with `strict_price_book`."""
 
-    def __init__(self, products: Dict[str, Dict[str, Dict[str, Any]]]):
+    def __init__(self, products: Dict[str, Dict[str, Dict[str, Any]]],
+                 funding_sources: Optional[Dict[str, list]] = None):
         self._products = products
+        # 0.7.0: product -> the billing buckets that may pay for it (absent = all).
+        self._funding_sources = dict(funding_sources or {})
 
     def products(self) -> list:
         return sorted(self._products)
+
+    def funding_sources(self, product: str) -> Optional[list]:
+        """The product's declared ``funding_sources`` (``pricing.products.<product>.funding_sources``),
+        or None when it declares none (every bucket may pay)."""
+        declared = self._funding_sources.get(product)
+        return list(declared) if declared is not None else None
 
     def costs(self, product: str, variant: Optional[str] = None) -> tuple:
         """(hourly_rate, allocation_fee) as Decimals. A product with several variants needs the
@@ -208,7 +230,9 @@ class PriceBook:
                     f"pricing product {product!r} has {len(variants)} variants and {len(defaults)} marked "
                     f"default: true — name the variant, or mark exactly one default")
             chosen = defaults[0]
-        return Decimal(str(chosen["price_per_hour"])), Decimal(str(chosen["allocation_price"]))
+        # Validated exact (<= 6 decimal places) by strict_price_book; read the same way here.
+        return (config_money(chosen["price_per_hour"], where=f"{product}.price_per_hour"),
+                config_money(chosen["allocation_price"], where=f"{product}.allocation_price"))
 
 
 def strict_price_book(pricing: Any) -> PriceBook:
@@ -222,7 +246,16 @@ def strict_price_book(pricing: Any) -> PriceBook:
             "declare pricing.products.<product>.variants.<variant>.{price_per_hour, allocation_price} "
             "in quota-config.json")
     problems = []
+    funding: Dict[str, list] = {}
     for product_id, product in pricing["products"].items():
+        # 0.7.0: which of billing's buckets may pay for this product — validated here, at
+        # construction, so a typo can never silently widen (or empty) what pays.
+        if isinstance(product, dict) and "funding_sources" in product:
+            try:
+                funding[product_id] = validate_funding_sources(
+                    product["funding_sources"], where=f"{product_id}.funding_sources")
+            except ValueError as e:
+                problems.append(str(e))
         variants = (product or {}).get("variants") if isinstance(product, dict) else None
         if not isinstance(variants, dict) or not variants:
             problems.append(f"{product_id}: no variants")
@@ -234,10 +267,13 @@ def strict_price_book(pricing: Any) -> PriceBook:
                 if raw is None:
                     problems.append(f"{product_id}:{variant_id} missing {name}")
                     continue
+                # 0.7.0: exact or refused — more than 6 decimal places (or a JSON number a double
+                # cannot carry exactly) is a load error, never a silently rounded price.
                 try:
-                    value = Decimal(str(raw))
-                except (InvalidOperation, ValueError, TypeError):
-                    problems.append(f"{product_id}:{variant_id} {name}={raw!r} is not a number")
+                    value = config_money(raw, where=f"{product_id}:{variant_id} {name}")
+                except MoneyError as e:
+                    problems.append(str(e) if e.kind == "precision" or e.kind == "range"
+                                    else f"{product_id}:{variant_id} {name}={raw!r} is not a number")
                     continue
                 if not value.is_finite() or value < 0 or (minimum_exclusive and value == 0):
                     problems.append(f"{product_id}:{variant_id} {name}={raw!r} is not allowed")
@@ -245,7 +281,7 @@ def strict_price_book(pricing: Any) -> PriceBook:
         raise MeterConfigError("pricing.products is incomplete — a variant without a price would be "
                                "reserved and billed at a number nobody agreed: " + "; ".join(problems))
     return PriceBook({pid: {vid: dict(v) for vid, v in prod["variants"].items()}
-                      for pid, prod in pricing["products"].items()})
+                      for pid, prod in pricing["products"].items()}, funding_sources=funding)
 
 
 class MeteredRun:
@@ -355,8 +391,9 @@ class ResourceMeter:
             not resumed yet) — look it up by ``event.reservation_id``.
         event_dedup: dedup store for funds events (default per-process window; None = off).
         tool_id: billing ``tool_id`` on reserves; default the billing client's ``service_name``.
-        allow_missing_topic: accept an emitter with no SNS lifecycle topic (settle-only mode; heartbeats
-            then never reach billing). Default False — that is a construction error.
+        allow_missing_topic: accept an emitter that cannot reach billing (no SNS lifecycle topic and,
+            since 0.7.0, no HTTPS billing client either — settle-only mode; heartbeats then never
+            reach billing). Default False — that is a construction error.
         clock: injectable ``() -> aware datetime`` (tests).
     """
 
@@ -380,15 +417,24 @@ class ResourceMeter:
                 "resource_started", "resource_heartbeat", "resource_stopped", "resource_deleted")):
             raise MeterConfigError(
                 "ResourceMeter needs a lifecycle emitter (LifecycleEmitter). setup_quota() builds one "
-                "only when quota-config.json sets billing_integration.cost_resource_key "
-                "(app.state.quota_emitter); otherwise construct LifecycleEmitter(...) yourself. Got: %r"
+                "whenever billing is configured (a billing API key, e.g. BILLING_SERVICE_API_KEY) — "
+                "app.state.quota_emitter; otherwise construct LifecycleEmitter(...) yourself. Got: %r"
                 % (emitter,))
-        if not allow_missing_topic and getattr(emitter, "topic_configured", True) is False:
+        # 0.7.0: an emitter that reaches billing over HTTPS (no topic) is fine; the refusal is for
+        # an emitter with NO transport. Emitters without `transport_configured` (custom/fakes) are
+        # judged on `topic_configured` exactly as before.
+        reaches_billing = getattr(emitter, "transport_configured", None)
+        if reaches_billing is None:
+            reaches_billing = getattr(emitter, "topic_configured", True) is not False
+        if not allow_missing_topic and reaches_billing is False:
             raise MeterConfigError(
-                "the lifecycle emitter has no SNS topic (AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN / "
-                "outbox.sns_topic_arn / sns_topic_arn=): no heartbeat would reach billing, so the "
-                "funded hold and funds events would never engage. Configure the topic, or pass "
-                "allow_missing_topic=True to accept settle-only metering knowingly.")
+                "the lifecycle emitter cannot reach billing: no SNS topic "
+                "(AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN / outbox.sns_topic_arn / sns_topic_arn=) and no "
+                "billing client for the HTTPS lifecycle intake (setup_quota wires one when "
+                "BILLING_SERVICE_API_KEY is set; or LifecycleEmitter(settlement_client=...)). No "
+                "heartbeat would reach billing, so the funded hold and funds events would never "
+                "engage. Configure either, or pass allow_missing_topic=True to accept settle-only "
+                "metering knowingly.")
         self._check_billing_on(emitter)
         interval = float(heartbeat_interval_seconds)
         if interval <= 0:
@@ -439,8 +485,8 @@ class ResourceMeter:
             return rate, fee, meta
         if hourly_rate is None:
             raise MeterConfigError("a price is required: product= (declared in pricing.products) or hourly_rate=")
-        fee = _decimal("allocation_fee", allocation_fee if allocation_fee is not None else 0)
-        return _decimal("hourly_rate", hourly_rate), fee, {}
+        fee = _money("allocation_fee", allocation_fee if allocation_fee is not None else 0)
+        return _money("hourly_rate", hourly_rate), fee, {}
 
     async def reserve(self, *, org_id: str, user_id: str, resource_id: str,
                       resource_type: Optional[str] = None, product: Optional[str] = None,
@@ -448,7 +494,8 @@ class ResourceMeter:
                       allocation_fee: Any = None, estimated_cost: Any = None,
                       operation_type: Optional[str] = None, request_id: Optional[str] = None,
                       instance_type: Optional[str] = None,
-                      metadata: Optional[dict] = None) -> MeteredRun:
+                      metadata: Optional[dict] = None,
+                      funding_sources: Optional[list] = None) -> MeteredRun:
         """Hold funds for one lifetime. Raises InsufficientFundsError (402),
         ReservationLimitedError (429), MeterConfigError (bad input) or BillingServiceError
         (anything else — fail closed: do not launch).
@@ -456,11 +503,28 @@ class ResourceMeter:
         Price: ``product`` (+ ``variant``) from the meter's declared pricing, or an explicit
         ``hourly_rate`` (+ ``allocation_fee``). ``resource_type`` defaults to ``product``. The product
         and variant ride every lifecycle event's metadata so billing can check the rate against the
-        catalog the client publishes."""
+        catalog the client publishes.
+
+        Funding sources (0.7.0): with ``product``, the product's declared
+        ``pricing.products.<product>.funding_sources`` is sent automatically. Without a product,
+        pass ``funding_sources=`` explicitly. Never both (declare it once). Absent = every bucket."""
         org_id = _required("org_id", org_id)
         user_id = _required("user_id", user_id)
         resource_id = _required("resource_id", resource_id)
         rate, fee, price_meta = self._resolve_price(product, variant, hourly_rate, allocation_fee)
+        declared_funding = (self._prices.funding_sources(price_meta["product"])
+                            if (self._prices is not None and "product" in price_meta) else None)
+        if funding_sources is not None and declared_funding is not None:
+            raise MeterConfigError(
+                f"funding_sources is declared for product {price_meta['product']!r} in "
+                "pricing.products — do not pass it again (declare it once)")
+        if funding_sources is not None:
+            try:
+                funding_sources = validate_funding_sources(funding_sources)
+            except ValueError as e:
+                raise MeterConfigError(str(e))
+        else:
+            funding_sources = declared_funding
         resource_type = _required("resource_type", resource_type if resource_type is not None else product)
         if rate <= 0:
             raise MeterConfigError(
@@ -469,8 +533,11 @@ class ResourceMeter:
         if fee < 0:
             raise MeterConfigError("allocation_fee must be >= 0")
         metadata = {**(metadata or {}), **price_meta}
-        estimate = (_decimal("estimated_cost", estimated_cost) if estimated_cost is not None
-                    else fee + rate * self._hold_hours)
+        # 0.7.0: the hold estimate is the meter's one COMPUTED amount — rounded ROUND_UP (away from
+        # zero, at most one micro-unit) to 6 places, billing's rule (ab0t_quota.money.round_money);
+        # an explicit estimate must already be exact.
+        estimate = (_money("estimated_cost", estimated_cost) if estimated_cost is not None
+                    else round_money(fee + rate * self._hold_hours))
         if estimate <= 0:
             raise MeterConfigError("estimated_cost must be > 0")
         self._check_billing_on(self._emitter)
@@ -478,10 +545,15 @@ class ResourceMeter:
         meta = dict(metadata or {})
         meta.setdefault("resource_id", resource_id)
 
+        # Sent only when declared, so a client (or test double) without the option sees exactly
+        # the 0.6.10 call.
+        extra = {"funding_sources": funding_sources} if funding_sources is not None else {}
+
         async def _call():
             return await self._billing.reserve_funds_result(
                 org_id, user_id, estimate, tool_id=self._tool_id, session_id=resource_id,
                 operation_type=operation_type or resource_type, metadata=meta, request_id=rid,
+                **extra,
             )
 
         try:

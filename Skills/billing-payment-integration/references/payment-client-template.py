@@ -16,6 +16,7 @@ Usage:
 
 import httpx
 import os
+from decimal import Decimal
 from typing import Dict, Any, Optional
 import structlog
 
@@ -81,11 +82,12 @@ class PaymentServiceClient:
         return await self._request("POST", f"/checkout/{org_id}/plan/{plan_id}", json=body)
 
     async def create_topup_session(
-        self, org_id: str, amount: float,
+        self, org_id: str, amount: Decimal,
         success_url: str, cancel_url: str,
     ) -> Dict[str, Any]:
+        # Money is an exact Decimal, sent as a JSON string — never a float.
         return await self._request("POST", f"/checkout/{org_id}/session", json={
-            "amount": amount, "currency": "usd",
+            "amount": str(amount), "currency": "usd",
             "description": f"Balance top-up ${amount:.2f}",
             "mode": "payment",
             "success_url": success_url, "cancel_url": cancel_url,

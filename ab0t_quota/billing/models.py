@@ -7,9 +7,17 @@ pass through without breaking consumers.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def _exact(value: Any) -> Optional[Decimal]:
+    """An upstream money value as an exact Decimal via its shortest text (never Decimal(float))."""
+    if value is None:
+        return None
+    return Decimal(str(value))
 
 
 # =========================================================================
@@ -227,6 +235,12 @@ class SubscriptionItem(BaseModel):
     updated_at: Optional[str] = None
     model_config = {"extra": "allow"}
 
+    @property
+    def amount_decimal(self) -> Optional[Decimal]:
+        """``amount`` as an exact Decimal (0.7.0). ``amount`` stays a float so the JSON shape of
+        responses built from this model does not change; do money arithmetic on this instead."""
+        return _exact(self.amount)
+
 
 class SubscriptionsResponse(BaseModel):
     subscriptions: List[SubscriptionItem] = Field(default_factory=list)
@@ -317,6 +331,12 @@ class PlanPrice(BaseModel):
     interval_count: int = 1
     display_text: Optional[str] = None
     model_config = {"extra": "allow"}
+
+    @property
+    def amount_decimal(self) -> Decimal:
+        """``amount`` as an exact Decimal (0.7.0). ``amount`` stays a float so the public plans
+        response keeps its JSON shape; do money arithmetic on this instead."""
+        return _exact(self.amount)
 
 
 class PlanFeature(BaseModel):

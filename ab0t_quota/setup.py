@@ -27,13 +27,14 @@ If you also have your own lifespan, pass it before calling setup_quota::
 The consumer never imports any other mesh service client and never sets
 URL env vars for upstream services. They only need:
 
-  * `AB0T_MESH_API_KEY` — single mesh credential
+  * `BILLING_SERVICE_API_KEY` / `PAYMENT_SERVICE_API_KEY` — the keys
+    `authsetup connect billing|payment` mints (or the shared `AB0T_MESH_API_KEY`)
   * `quota-config.json`  — tier definitions, resources, bundles, pricing
   * `AB0T_CONSUMER_ORG_ID` (only when enable_paid=True)
 
-Internally the library resolves mesh URLs from defaults; ops can override
-via `AB0T_MESH_<SERVICE>_URL` for local dev — those overrides are NOT part
-of the consumer-facing API.
+Internally the library resolves mesh URLs from defaults; `BILLING_SERVICE_URL`
+/ `PAYMENT_SERVICE_URL` override them (the deprecated `AB0T_MESH_<SERVICE>_URL`
+still works). Names + precedence: ab0t_quota/mesh_env.py.
 
 DEPLOYMENT MODES
 ----------------
@@ -109,10 +110,15 @@ _MESH_DEFAULTS: dict[str, str] = {
 
 
 def _mesh_url(service: str) -> str:
-    """Resolve the URL for a mesh service. Library-internal."""
+    """Resolve the URL for a mesh service. Library-internal.
+
+    0.7.0: `<SERVICE>_SERVICE_URL` (the name `authsetup connect` prints) >
+    the deprecated `AB0T_MESH_<SERVICE>_URL` (one warning per process) > the default."""
+    from .mesh_env import resolve_service_url
     env_override = os.getenv(f"AB0T_MESH_{service.upper()}_URL")
-    if env_override:
-        return env_override
+    resolved, _source = resolve_service_url(service, env_override)
+    if resolved:
+        return resolved
     if service not in _MESH_DEFAULTS:
         raise KeyError(f"Unknown mesh service: {service}")
     return _MESH_DEFAULTS[service]
@@ -573,6 +579,11 @@ def setup_quota(
             outbox_ddb_close = await _resolve_outbox_durability(
                 _app, drain_emitter, redis=redis, config=config,
                 storage=storage, enable_paid=enable_paid,
+                # 0.7.0: an AUTO-wired emitter (no cost_resource_key) turns lifecycle
+                # billing OFF loudly instead of refusing to start; an explicitly
+                # configured one keeps the refuse-to-start rule.
+                refuse_if_not_durable=not bool(
+                    getattr(_app.state, "quota_emitter_auto_wired", False)),
             )
             if not drain_emitter._billing_disabled:
                 drain_emitter.start_drain_worker(
@@ -1096,11 +1107,9 @@ async def _publish_tier_catalog(
     state. Library-internal — consumers never call this directly.
     """
     import httpx
-    # Catalog publish targets billing — use billing-scoped key if set
-    mesh_key = (
-        os.getenv("AB0T_MESH_BILLING_API_KEY", "")
-        or os.getenv("AB0T_MESH_API_KEY", "")
-    )
+    # Catalog publish targets billing — the billing key (mesh_env precedence)
+    from .mesh_env import service_api_key
+    mesh_key = service_api_key("billing")
     if not mesh_key:
         logger.debug("catalog publish skipped: no billing mesh API key set")
         return False
@@ -1282,11 +1291,9 @@ def _build_tier_provider(config: dict, redis: Redis) -> TierProvider:
 
     if provider_type in ("mesh", "billing"):
         billing_url = _mesh_url("billing")
-        # Tier reads hit billing — billing-scoped key, fall back to unified
-        mesh_key = (
-            os.getenv("AB0T_MESH_BILLING_API_KEY", "")
-            or os.getenv("AB0T_MESH_API_KEY", "")
-        )
+        # Tier reads hit billing — the billing key (mesh_env precedence)
+        from .mesh_env import service_api_key
+        mesh_key = service_api_key("billing")
 
         async def fetch_tier(org_id: str) -> str:
             # DSD-01/02 (ticket 20260810_tier_failclosed_lastknowngood): NEVER
@@ -2108,7 +2115,8 @@ async def _gate_redis_counter_store(app, redis, config) -> None:
         logger.error("REDIS MEMORY HEADROOM LOW (D-77): %s", mem_detail)
 
 
-async def _resolve_outbox_durability(app, emitter, *, redis, config, storage, enable_paid):
+async def _resolve_outbox_durability(app, emitter, *, redis, config, storage, enable_paid,
+                                     refuse_if_not_durable: bool = True):
     """D-32/D-34 — make the lifecycle outbox durable BY DEFAULT, and REFUSE TO
     START a paid service that cannot durably bill (D-34 Option A). Returns an
     async close callable for a self-provisioned DDB client, or None. Sets
@@ -2216,6 +2224,24 @@ async def _resolve_outbox_durability(app, emitter, *, redis, config, storage, en
         logger.warning("paid service starting with billing DISABLED (allow_ephemeral=true, DEV): %s", detail)
         return ddb_close
 
+    if not refuse_if_not_durable:
+        # 0.7.0: the emitter was wired AUTOMATICALLY (billing configured, no
+        # cost_resource_key) — the service did not ask for lifecycle billing, so it must not
+        # be refused startup over it. Lifecycle money events are REFUSED loudly instead
+        # (emit() returns False with an ERROR; ResourceMeter refuses to construct).
+        emitter.disable_billing(f"no durable outbox ({detail}); lifecycle emitter auto-wired")
+        caps["billing"] = f"OFF — no durable outbox ({detail}, auto-wired lifecycle emitter)"
+        app.state.quota_capabilities = caps
+        logger.error(
+            "LIFECYCLE BILLING OFF: no durable outbox store (%s). The service starts, but "
+            "lifecycle money events (reserve/heartbeat/stop through the emitter or a "
+            "ResourceMeter) are refused. Fix: make the outbox DDB table reachable "
+            "(outbox.store=ddb; pre-create it or set storage.auto_create_tables=true), or use a "
+            "durable Redis (persistence + non-evicting policy, or "
+            "outbox.redis_durability_confirmed=true). Not metering anything? Set "
+            "billing_integration.lifecycle=false to not wire the emitter.", detail)
+        return ddb_close
+
     # D-34 Option A: a paid service that cannot durably bill must NOT start.
     # Serving billable work for free is the leak, not availability — QB-01 through
     # a different door.
@@ -2249,27 +2275,46 @@ def _wire_paid_tier_sync(
 ) -> Optional[dict]:
     """Mount the paid-tier surface synchronously: lifecycle emitter, billing
     proxy router. Returns state needed by the lifespan (heartbeat monitor)."""
-    # Mesh credentials. Today the ab0t mesh issues separate API keys per
-    # upstream service (billing has its own scope set, payment has its own).
-    # Allow per-upstream override; fall back to AB0T_MESH_API_KEY for the
-    # future unified-mesh-credential case.
-    mesh_key = os.getenv("AB0T_MESH_API_KEY", "")
-    billing_api_key = os.getenv("AB0T_MESH_BILLING_API_KEY", "") or mesh_key
-    payment_api_key = os.getenv("AB0T_MESH_PAYMENT_API_KEY", "") or mesh_key
+    # Mesh credentials. The ab0t mesh issues separate API keys per upstream
+    # service (billing has its own scope set, payment has its own). 0.7.0:
+    # the names `authsetup connect billing|payment` prints come first
+    # (BILLING_SERVICE_API_KEY / PAYMENT_SERVICE_API_KEY), then the deprecated
+    # AB0T_MESH_{BILLING,PAYMENT}_API_KEY, then the shared AB0T_MESH_API_KEY.
+    from .mesh_env import service_api_key
+    billing_api_key = service_api_key("billing")
+    payment_api_key = service_api_key("payment")
     consumer_org_id = os.getenv("AB0T_CONSUMER_ORG_ID", "")
     state: dict = {}
 
+    bi_cfg = config.get("billing_integration", {}) or {}
+    cost_resource_key = bi_cfg.get("cost_resource_key")
+    # 0.7.0: the topic is read from config too (outbox.sns_topic_arn), not only env.
+    from .resolve import resolve_sns_topic
+    sns_topic_arn = resolve_sns_topic(config).value
+
     if not (billing_api_key or payment_api_key):
-        logger.warning("enable_paid=True but no mesh API key set "
-                       "(AB0T_MESH_API_KEY or AB0T_MESH_{BILLING,PAYMENT}_API_KEY); "
+        logger.warning("enable_paid=True but no billing/payment API key set "
+                       "(BILLING_SERVICE_API_KEY / PAYMENT_SERVICE_API_KEY — the names "
+                       "`authsetup connect billing|payment` prints — or AB0T_MESH_API_KEY); "
                        "skipping paid-tier wiring")
+        if cost_resource_key and not sns_topic_arn:
+            logger.error(
+                "LIFECYCLE EVENTS CANNOT REACH BILLING: billing_integration.cost_resource_key is "
+                "set but there is no SNS lifecycle topic and no billing API key for billing's "
+                "HTTPS lifecycle intake. Fix: run `authsetup connect billing` and set "
+                "BILLING_SERVICE_API_KEY (no topic or IAM needed).")
         return state
 
-    # LifecycleEmitter bound to engine for cost auto-recording. The
-    # consumer can opt out of auto-record by setting cost_resource_key
-    # to null in config (some consumers track cost out-of-band).
-    cost_resource_key = config.get("billing_integration", {}).get("cost_resource_key")
-    if cost_resource_key:
+    # LifecycleEmitter. 0.7.0: wired whenever billing is configured (a billing API
+    # key) — not only when cost_resource_key is set. cost_resource_key still turns on the
+    # monthly-cost auto-record (null/absent = no auto-record; the emitter is still wired).
+    # Explicit off switch: billing_integration.lifecycle = false.
+    lifecycle_off = bi_cfg.get("lifecycle") is False
+    explicit_lifecycle = bool(cost_resource_key)
+    auto_lifecycle = (not explicit_lifecycle) and (not lifecycle_off) and bool(billing_api_key)
+    if lifecycle_off and not explicit_lifecycle:
+        logger.info("lifecycle emitter not wired (billing_integration.lifecycle=false)")
+    if explicit_lifecycle or auto_lifecycle:
         from .billing.lifecycle import LifecycleEmitter
         # Outbox knobs (QB-01 / D-9 / D-12). Default horizon 900s — the
         # deployed reservation window is unverified (prod file says 1440min,
@@ -2306,19 +2351,36 @@ def _wire_paid_tier_sync(
             logger.error(
                 "D-12: NO billing API key — the lifecycle outbox has NO settlement "
                 "fallback. A money event that misses its reservation window will be "
-                "VOIDED and the revenue LOST. Set AB0T_MESH_BILLING_API_KEY."
+                "VOIDED and the revenue LOST. Set BILLING_SERVICE_API_KEY (the name "
+                "`authsetup connect billing` prints)."
             )
 
         emitter = LifecycleEmitter(
+            sns_topic_arn=sns_topic_arn,
             engine=engine,
-            cost_resource_key=cost_resource_key,
+            cost_resource_key=cost_resource_key or None,
             outbox_enabled=outbox_cfg.get("enabled", True),
             outbox_max_retry_horizon_s=float(outbox_cfg.get("max_retry_horizon_s", 900.0)),
             outbox_past_horizon=outbox_cfg.get("past_horizon", "void_and_alert"),
             outbox_store=provisional_store,
+            # Also the HTTPS lifecycle transport when no SNS topic is configured.
             settlement_client=settlement_client,
         )
         app.state.quota_emitter = emitter
+        # An auto-wired emitter never stops the service from starting: with no durable
+        # outbox its lifecycle billing is turned OFF loudly instead (the lifespan reads this).
+        app.state.quota_emitter_auto_wired = auto_lifecycle
+        if not emitter.transport_configured:
+            logger.error(
+                "LIFECYCLE EVENTS CANNOT REACH BILLING: no SNS lifecycle topic "
+                "(outbox.sns_topic_arn / AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN) and no billing API "
+                "key for billing's HTTPS lifecycle intake. Heartbeats will be voided and a stop "
+                "can only settle late. Fix: run `authsetup connect billing` and set "
+                "BILLING_SERVICE_API_KEY (no topic or IAM needed).")
+        else:
+            logger.info("lifecycle emitter wired (%s; transport=%s; cost auto-record=%s)",
+                        "auto (billing configured)" if auto_lifecycle else "cost_resource_key set",
+                        emitter.transport, cost_resource_key or "off")
 
         # Heartbeat monitor (DEPRECATED — D-67 / QB-04). Superseded by the
         # observed_usage_provider seam + reconciler (D-33): provider-PULLED existence
@@ -2450,8 +2512,16 @@ def _wire_paid_tier_sync(
             except Exception as e:
                 logger.warning("stale-lease sweeper wiring failed: %s", e)
 
+            # 0.7.0: secret rotation overlap — the Go library's env name, comma-separated.
+            previous_secrets = [s.strip() for s in
+                                os.getenv("AB0T_AUTH_WEBHOOK_SECRET_PREVIOUS", "").split(",") if s.strip()]
+            if previous_secrets:
+                logger.info("auth-event receiver: accepting %d previous webhook secret(s) during a "
+                            "rotation — remove AB0T_AUTH_WEBHOOK_SECRET_PREVIOUS once it is complete",
+                            len(previous_secrets))
             app.include_router(
-                _ae.make_router(webhook_secret=webhook_secret, ledger_store=ledger_store),
+                _ae.make_router(webhook_secret=webhook_secret, ledger_store=ledger_store,
+                                previous_secrets=previous_secrets),
                 prefix=route_prefix + "/quotas",
             )
             logger.info("auth-event webhook mounted at %s/quotas/_webhooks/auth (ledger=%s)",
@@ -2461,17 +2531,16 @@ def _wire_paid_tier_sync(
             # Build the legacy initial_credits dict from tiers (back-compat
             # path); also pass tier_registry so the new credit_grant schema
             # takes precedence when configured.
-            legacy_initial_credits: dict[str, float] = {}
+            legacy_initial_credits: dict = {}
             for tier_id, tier_cfg in tiers.items():
                 ic = getattr(tier_cfg, "initial_credit", None)
                 if ic is not None and ic > 0:
-                    legacy_initial_credits[tier_id] = float(ic)
+                    # 0.7.0: the exact Decimal from the tier config (was float(ic)).
+                    legacy_initial_credits[tier_id] = ic
 
             billing_url = _mesh_url("billing")
-            billing_api_key = (
-                os.getenv("AB0T_MESH_BILLING_API_KEY", "")
-                or os.getenv("AB0T_MESH_API_KEY", "")
-            )
+            from .mesh_env import service_api_key
+            billing_api_key = service_api_key("billing")
             mesh_api_key = os.getenv("AB0T_MESH_API_KEY", "") or billing_api_key
             # T-1/ENV-08: declared/namespaced only — the generic AUTH_SERVICE_URL
             # read is gone. Unset ⇒ the PIN path is off (logged in the plan).
@@ -2490,6 +2559,9 @@ def _wire_paid_tier_sync(
                 mesh_api_key=mesh_api_key,
                 pin_store=None,  # consumer can pass their own pin_store via @on_auth_event if needed
                 tier_registry=tiers,
+                # 0.7.0: the receiver's DURABLE ledger (DDB > Redis > memory) for the grant's dedup
+                # rows — it used the in-process fallback, lost on restart.
+                ledger_store=ledger_store,
             )
 
             # Sentinel attribute so we can detect/un-register the lib-owned

@@ -42,10 +42,12 @@ Public endpoint (no auth). Returns all tiers for pricing page comparison.
 
 ```python
 @app.get("/api/quotas/tiers", tags=["Quotas"])
-async def get_quota_tiers():
-    from ab0t_quota.tiers import DEFAULT_TIERS
+async def get_quota_tiers(request: Request):
+    # YOUR tiers, as loaded from quota-config.json (the library ships none since 0.7.0;
+    # setup_quota also mounts this route for you at /api/quotas/tiers).
+    tier_catalog = request.app.state.quota.engine._tiers
     tiers = []
-    for tier in sorted(DEFAULT_TIERS.values(), key=lambda t: t.sort_order):
+    for tier in sorted(tier_catalog.values(), key=lambda t: t.sort_order):
         limits = {}
         for key, tl in tier.limits.items():
             limits[key] = {

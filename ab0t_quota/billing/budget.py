@@ -24,7 +24,8 @@ import logging
 from decimal import Decimal
 from typing import Any, Dict, Optional
 
-from .clients import BillingServiceClient, BillingServiceError
+from ..money import config_money
+from .clients import BillingServiceClient, BillingServiceError, validate_funding_sources
 
 logger = logging.getLogger("ab0t_quota.billing.budget")
 
@@ -61,13 +62,18 @@ class BudgetChecker:
         self.pricing = pricing_config
         self.enforcement = enforcement_enabled
         self._ambiguous: Dict[str, list] = {}
+        # 0.7.0: pricing key -> the product's declared funding_sources (absent = every
+        # bucket). Kept apart from the cost table so get_costs() returns exactly what it did.
+        self._funding: Dict[str, list] = {}
         self._product_costs = self._build_cost_table()
 
     @staticmethod
     def _variant_costs(v: Dict[str, Any]) -> Dict[str, Decimal]:
+        # 0.7.0: exact or refused at construction — a price with more than 6 decimal places (or a
+        # JSON number a double cannot carry exactly) raises MoneyError (a ValueError) naming it.
         return {
-            "hourly_rate": Decimal(str(v.get("price_per_hour", "0.10"))),
-            "allocation_fee": Decimal(str(v.get("allocation_price", "0.01"))),
+            "hourly_rate": config_money(v.get("price_per_hour", "0.10"), where="price_per_hour"),
+            "allocation_fee": config_money(v.get("allocation_price", "0.01"), where="allocation_price"),
         }
 
     def _build_cost_table(self) -> Dict[str, Dict[str, Decimal]]:
@@ -86,7 +92,13 @@ class BudgetChecker:
         costs: Dict[str, Dict[str, Decimal]] = {}
         bare_claims: Dict[str, list] = {}
 
+        funding_by_product: Dict[str, list] = {}
         for product_id, product in products.items():
+            if isinstance(product, dict) and "funding_sources" in product:
+                # Validated at construction (raises ValueError) — never a silent widening.
+                funding_by_product[product_id] = validate_funding_sources(
+                    product["funding_sources"], where=f"pricing.products.{product_id}.funding_sources")
+                self._funding[product_id] = funding_by_product[product_id]
             variants = product.get("variants", {})
             # Use default variant
             default = None
@@ -98,6 +110,8 @@ class BudgetChecker:
 
             for variant_id, v in variants.items():
                 costs[f"{product_id}:{variant_id}"] = self._variant_costs(v)
+                if product_id in funding_by_product:
+                    self._funding[f"{product_id}:{variant_id}"] = funding_by_product[product_id]
                 bare_claims.setdefault(variant_id, []).append((product_id, v))
 
         for variant_id, claims in bare_claims.items():
@@ -115,8 +129,15 @@ class BudgetChecker:
                 )
                 continue
             costs[variant_id] = self._variant_costs(claims[0][1])
+            if claims[0][0] in funding_by_product:
+                self._funding[variant_id] = funding_by_product[claims[0][0]]
 
         return costs
+
+    def funding_sources(self, product_or_instance: str) -> Optional[list]:
+        """The declared funding_sources for a pricing key (0.7.0), or None (every bucket)."""
+        declared = self._funding.get(product_or_instance)
+        return list(declared) if declared is not None else None
 
     def get_costs(self, product_or_instance: str) -> Dict[str, Decimal]:
         """Get pricing for a product id, a variant name, or `product:variant`.
@@ -173,12 +194,17 @@ class BudgetChecker:
             return None
 
         estimated = self.estimate_reservation(product_or_instance)
+        # 0.7.0: the product's declared funding_sources ride the reserve; sent only when
+        # declared, so the call is exactly the 0.6.10 call otherwise.
+        declared_funding = self._funding.get(product_or_instance)
+        extra = {"funding_sources": list(declared_funding)} if declared_funding is not None else {}
         reservation_id = await self.billing.reserve_funds(
             org_id=org_id,
             user_id=user_id,
             estimated_cost=str(estimated),
             operation_type=resource_type,
             metadata=metadata or {},
+            **extra,
         )
 
         if reservation_id is None:

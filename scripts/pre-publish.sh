@@ -15,6 +15,11 @@
 #   5. If a tag is requested, that tag matches the version
 #   6. Internal-only patterns in NEW files only (since dev/ is grandfathered)
 #   7. Internal customer / org names that shouldn't ship publicly
+#   8-9. .gitignore sanity; tracked-but-ignored files
+#  10. Packaging gate (scripts/packaging-gate.sh) — when publishing a tag (PRE_PUBLISH_TAG, set by
+#      push.sh) or PACKAGING_GATE=1: build the wheel, install it into a fresh venv per install shape
+#      (none / billing / all) and construct what each shape promises. PACKAGING_GATE=0 skips it
+#      (warning) — e.g. offline; never for a real release.
 #
 # Designed to ratchet — if a check finds something pre-existing in
 # already-public files, it's reported as INFO not ERROR. Only NEW
@@ -88,6 +93,22 @@ declare -A patterns=(
   ["ab0t live mesh key"]='ab0t_sk_live_[A-Za-z0-9]{16,}'
 )
 
+# 2026-11-27 (owner-approved): EXACT test vectors that match a pattern above but are NOT secrets — the Standard
+# Webhooks specification's published example and labelled fakes in tests/webhook_signature_golden_20261126.json
+# (identical copy in ab0t-quota-go) and the edge-case tests. Matched as the WHOLE token: any other value is still an
+# error. Keep this list short; every entry needs a reason. (gitleaks has the same entries in .gitleaks.toml.)
+live_secret_allowlist=(
+  "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"                                       # Standard Webhooks spec example
+  "whsec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"   # counting pattern
+  "whsec_bmV3LXNlY3JldC0wMDAwMDAwMDAwMDAwMDAw"                               # base64("new-secret-000…"), fake
+  "whsec_b2xkLXNlY3JldC0wMDAwMDAwMDAwMDAwMDAw"                               # base64("old-secret-000…"), fake
+)
+is_allowlisted_token() {
+  local t="$1" a
+  for a in "${live_secret_allowlist[@]}"; do [ "$t" = "$a" ] && return 0; done
+  return 1
+}
+
 if [ -z "$new_files" ]; then
   info "No new files to scan"
 else
@@ -98,8 +119,14 @@ else
     matches=""
     for f in $scan_set; do
       [ -f "$f" ] || continue
-      hits=$(grep -EnH "$regex" "$f" 2>/dev/null | grep -v '__pycache__' || true)
-      [ -n "$hits" ] && matches+="$hits"$'\n'
+      # Each match separately (file:line:token), so an allowlisted token never hides another value on the same line.
+      hits=""
+      while IFS= read -r m; do
+        [ -n "$m" ] || continue
+        is_allowlisted_token "${m#*:*:}" && continue
+        hits+="$m"$'\n'
+      done < <(grep -EonH "$regex" "$f" 2>/dev/null | grep -v '__pycache__' || true)
+      [ -n "$hits" ] && matches+="$hits"
     done
     if [ -n "$matches" ]; then
       err "$label found in new files:"
@@ -312,6 +339,28 @@ if [ -n "$tracked_ignored" ]; then
   echo "    Fix: git rm -r --cached <dir>   (untracks, keeps the files on disk)"
 else
   ok "No tracked file is gitignored"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. Packaging gate — the declared dependencies cover what every install shape imports
+# ---------------------------------------------------------------------------
+# 0.6.10 shipped `import ab0t_quota` needing httpx (declared only in extras) and an SNS lifecycle
+# transport needing boto3 (missing from [billing]); both passed every test in a full dev venv. This
+# builds the wheel and installs it into a FRESH venv per shape. It needs a package index (it installs
+# the dependencies), so it runs when a tag is being published, or on request — not on every push.
+
+section "10. Packaging gate (fresh venv per install shape)"
+if [ "${PACKAGING_GATE:-}" = "0" ]; then
+  warn "Packaging gate SKIPPED (PACKAGING_GATE=0) — never skip it for a real release"
+elif [ -n "${PRE_PUBLISH_TAG:-}" ] || [ "${PACKAGING_GATE:-}" = "1" ]; then
+  if bash scripts/packaging-gate.sh >/tmp/packaging-gate.log 2>&1; then
+    ok "Every install shape (none / billing / all) imports and constructs what it promises"
+  else
+    err "Packaging gate failed — see /tmp/packaging-gate.log"
+    tail -25 /tmp/packaging-gate.log
+  fi
+else
+  info "Packaging gate runs when publishing a tag (PRE_PUBLISH_TAG) or with PACKAGING_GATE=1"
 fi
 
 # ---------------------------------------------------------------------------

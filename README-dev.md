@@ -9,6 +9,7 @@ Shared quota, rate-limit, and tier enforcement for ab0t platform services.
 pip install git+https://github.com/ab0t-com/ab0t-quota.git
 
 # With optional extras:
+pip install "ab0t-quota[billing] @ git+https://github.com/ab0t-com/ab0t-quota.git"   # billing surface + ResourceMeter (incl. boto3 for SNS)
 pip install "ab0t-quota[webhooks] @ git+https://github.com/ab0t-com/ab0t-quota.git"  # httpx (webhook alerts)
 pip install "ab0t-quota[dynamo] @ git+https://github.com/ab0t-com/ab0t-quota.git"    # aioboto3 (persistence)
 pip install "ab0t-quota[all] @ git+https://github.com/ab0t-com/ab0t-quota.git"       # everything
@@ -23,8 +24,8 @@ pip install -e ".[dev]"
 from redis.asyncio import Redis
 from ab0t_quota import QuotaEngine, QuotaGuard, QuotaCheckRequest, QuotaIncrementRequest
 from ab0t_quota.providers import JWTTierProvider
+from ab0t_quota import load_config, load_tiers
 from ab0t_quota.registry import ResourceRegistry, SANDBOX_RESOURCES
-from ab0t_quota.tiers import DEFAULT_TIERS
 
 # 1. Setup — LOCAL-DEV example: an explicitly declared localhost for a dev
 # box (the library itself never invents this value; production declares
@@ -37,7 +38,7 @@ engine = QuotaEngine(
     redis=redis,
     tier_provider=JWTTierProvider(),
     registry=registry,
-    tiers=DEFAULT_TIERS,
+    tiers=load_tiers(load_config()),   # YOUR tiers from quota-config.json (none are built in)
 )
 
 # 2. Check before creating a sandbox

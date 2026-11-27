@@ -16,7 +16,8 @@ So ``ResourceMeter(billing=fake, emitter=fake)`` runs end to end in a unit test,
     ``fake.reservation(rid).status`` (reserved | running | committed | refunded);
   * drive the funds signals billing would send: ``await fake.trigger_funds_low(rid)`` /
     ``await fake.trigger_funds_exhausted(rid, trigger=...)`` build billing's exact wire payload, wrap it
-    the way SNS→SQS delivers it, and hand it to every ``attach()``-ed meter or dispatcher.
+    the way SNS→SQS delivers it, and hand it to every ``attach()``-ed meter or dispatcher
+    (0.7.0: ``await fake.trigger_org_funds_low(org_id)`` sends the org-level funds_low).
 
 What it deliberately does NOT do: price anything. Billing owns the cost law (one implementation); a
 fake that re-implemented proration would be a second copy that drifts. Funds states here are driven by
@@ -45,14 +46,17 @@ from .clients import (
     ReserveOutcome,
     ReserveResult,
     _commit_request_body,
+    validate_funding_sources,
 )
 from .funds_events import (
     FundsEventKind,
+    TRIGGER_BALANCE_THRESHOLD,
     TRIGGER_COMMIT_OVERRUN,
     TRIGGER_HEARTBEAT,
     TRIGGER_SETTLEMENT_DEBT,
 )
 from .models import BillingBalanceResponse
+from ..money import money_text_lenient, to_money
 
 #: The lifecycle event namespace the emitter publishes under (same reason as
 #: funds_events.BILLING_EVENT_NAMESPACE: protocol names spelled as namespace + name).
@@ -83,6 +87,8 @@ class FakeReservation:
     hourly_rate: Optional[str] = None
     started_at: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    #: 0.7.0: the funding_sources the reserve asked for (None = not sent = every bucket)
+    funding_sources: Optional[List[str]] = None
 
 
 def _now_iso() -> str:
@@ -96,7 +102,10 @@ class FakeBilling:
                  topic_configured: bool = True):
         self.service_name = service_name
         self._topic_configured = topic_configured
-        self._balance: Dict[str, Decimal] = {k: Decimal(str(v)) for k, v in (balances or {}).items()}
+        # 0.7.0: exact — Decimal / str / int as given; a float works but is deprecated (str(), warned
+        # once), exactly like the real client. Never Decimal(float).
+        self._balance: Dict[str, Decimal] = {k: to_money(v, name=f"balances[{k!r}]")
+                                             for k, v in (balances or {}).items()}
         self._reservations: Dict[str, FakeReservation] = {}
         self._by_request_id: Dict[str, ReserveResult] = {}
         self._events: List[Dict[str, Any]] = []
@@ -118,7 +127,7 @@ class FakeBilling:
 
     # ------------------------------------------------------------------ billing-client half
     def set_balance(self, org_id: str, amount: Any) -> None:
-        self._balance[org_id] = Decimal(str(amount))
+        self._balance[org_id] = to_money(amount, name="amount")
 
     def held(self, org_id: str) -> Decimal:
         return sum((r.amount for r in self._reservations.values()
@@ -130,10 +139,18 @@ class FakeBilling:
     async def reserve_funds_result(self, org_id: str, user_id: str, estimated_cost: Any, *,
                                    tool_id: str = "default", session_id: str = "",
                                    operation_type: str = "api_call", metadata: Optional[dict] = None,
-                                   request_id: Optional[str] = None) -> ReserveResult:
-        self.reserve_calls.append({"org_id": org_id, "user_id": user_id, "estimated_cost": str(estimated_cost),
-                                   "tool_id": tool_id, "session_id": session_id,
-                                   "operation_type": operation_type, "request_id": request_id})
+                                   request_id: Optional[str] = None,
+                                   funding_sources: Optional[list] = None) -> ReserveResult:
+        # Same conversion as the real client's request body (a str, never a float).
+        amount = to_money(estimated_cost, name="estimated_cost")
+        call = {"org_id": org_id, "user_id": user_id, "estimated_cost": str(amount),
+                "tool_id": tool_id, "session_id": session_id,
+                "operation_type": operation_type, "request_id": request_id}
+        if funding_sources is not None:
+            # Same validation the real client applies before any network (0.7.0); recorded only
+            # when sent, so a reserve without it records exactly what 0.6.10 recorded.
+            call["funding_sources"] = validate_funding_sources(funding_sources)
+        self.reserve_calls.append(call)
         if self.reserve_failures:
             raise self.reserve_failures.pop(0)
         if request_id and request_id in self._by_request_id:
@@ -141,7 +158,6 @@ class FakeBilling:
         if org_id in self.limited_orgs:
             return ReserveResult(outcome=ReserveOutcome.LIMITED, reason=self.limited_orgs[org_id],
                                  request_id=request_id)
-        amount = Decimal(str(estimated_cost))
         available = self.available(org_id)
         if available < amount:
             return ReserveResult(outcome=ReserveOutcome.INSUFFICIENT_FUNDS, available_balance=available,
@@ -151,6 +167,7 @@ class FakeBilling:
         self._reservations[rid] = FakeReservation(
             reservation_id=rid, org_id=org_id, user_id=user_id, amount=amount, request_id=request_id,
             operation_type=operation_type, metadata=dict(metadata or {}),
+            funding_sources=call.get("funding_sources"),
         )
         result = ReserveResult(outcome=ReserveOutcome.RESERVED, reservation_id=rid, reserved_amount=amount,
                                available_balance=self.available(org_id), request_id=request_id)
@@ -160,10 +177,12 @@ class FakeBilling:
 
     async def reserve_funds(self, org_id: str, user_id: str, estimated_cost: Any, tool_id: str = "default",
                             session_id: str = "", operation_type: str = "api_call",
-                            metadata: Optional[dict] = None, request_id: Optional[str] = None) -> Optional[str]:
+                            metadata: Optional[dict] = None, request_id: Optional[str] = None,
+                            *, funding_sources: Optional[list] = None) -> Optional[str]:
         result = await self.reserve_funds_result(org_id, user_id, estimated_cost, tool_id=tool_id,
                                                  session_id=session_id, operation_type=operation_type,
-                                                 metadata=metadata, request_id=request_id)
+                                                 metadata=metadata, request_id=request_id,
+                                                 funding_sources=funding_sources)
         if result.outcome is ReserveOutcome.INSUFFICIENT_FUNDS:
             return None
         if result.outcome is ReserveOutcome.LIMITED:
@@ -267,8 +286,9 @@ class FakeBilling:
             "resource_type": resource_type,
             "reservation_id": reservation_id,
             "instance_type": instance_type,
-            "hourly_rate": str(hourly_rate) if hourly_rate else None,
-            "allocation_fee": str(allocation_fee) if allocation_fee else "0",
+            "hourly_rate": money_text_lenient(hourly_rate, name="hourly_rate") if hourly_rate else None,
+            "allocation_fee": (money_text_lenient(allocation_fee, name="allocation_fee")
+                               if allocation_fee else "0"),
             "started_at": started_at.isoformat() if started_at else None,
             "stopped_at": (stopped_at or datetime.now(timezone.utc)).isoformat(),
             "reason": reason,
@@ -385,6 +405,32 @@ class FakeBilling:
                                       **fields: Any) -> list:
         return await self.deliver(self.funds_payload(FundsEventKind.EXHAUSTED, reservation_id,
                                                      trigger=trigger, **fields))
+
+    def org_funds_low_payload(self, org_id: str, **fields: Any) -> Dict[str, Any]:
+        """0.7.0: billing's wire payload for the ORG-level ``billing.funds_low``
+        (``trigger="balance_threshold"``): no ``reservation_id``, the org's available funds and its
+        threshold. Extra ``fields`` override (e.g. ``available=``, ``threshold=``, ``balance=``).
+        Same shape as the Go fake's ``OrgFundsLowPayload``."""
+        payload: Dict[str, Any] = {
+            "event_type": FundsEventKind.LOW.event_type,
+            "trigger": TRIGGER_BALANCE_THRESHOLD,
+            "org_id": org_id,
+            "timestamp": _now_iso(),
+            "state": "low",
+            "available": str(self.available(org_id)),
+            "threshold": "0",
+            "balance": str(self._balance.get(org_id, Decimal("0"))),
+            "credit_balance": "0",
+            "subscription_credit": "0",
+            "reserved": str(self.held(org_id)),
+        }
+        payload.update({k: (str(v) if isinstance(v, Decimal) else v) for k, v in fields.items()})
+        return payload
+
+    async def trigger_org_funds_low(self, org_id: str, **fields: Any) -> list:
+        """0.7.0: deliver the org-level ``billing.funds_low`` (no reservation) to every attached
+        target — a ResourceMeter routes it to ``on_funds_low`` with ``run=None``."""
+        return await self.deliver(self.org_funds_low_payload(org_id, **fields))
 
 
 __all__ = ["FakeBilling", "FakeReservation"]

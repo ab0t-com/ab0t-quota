@@ -106,6 +106,15 @@ regexes = [
     '''hooks\.slack\.com/services/T123/B456/abc''',
     # Prose naming env-var identifiers (not values).
     '''`?AB0T_MESH_API_KEY`? env var''',
+    # 2026-11-27 (owner-approved): webhook-signature CONTRACT TEST VECTORS in
+    # tests/webhook_signature_golden_20261126.json (identical copy in ab0t-quota-go). Not secrets:
+    # the Standard Webhooks specification's published example, a counting pattern, and a labelled fake.
+    # Exact values only — any other whsec_ value is still a finding.
+    '''^whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw$''',
+    '''^whsec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
+    '''^uj2001-a-0123456789abcdef$''',
+    # 2026-11-27: test tables listing OUR OWN env-var identifiers (names, never values).
+    '''^AB0T_MESH_(BILLING_URL|API_KEY|BILLING_API_KEY)$''',
 ]
 # Known false positives in HISTORY (commit 933ebb04, 2026-04-28), exempted by
 # exact fingerprint so any NEW occurrence in a new commit is NOT silenced:

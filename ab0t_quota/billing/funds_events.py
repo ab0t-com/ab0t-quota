@@ -3,7 +3,11 @@
 Billing publishes two CLIENT events when an org's money runs low or out:
 
   * ``billing.funds_low``        a running reservation is still funded, but for less than
-                                 billing's low-water runway (``trigger="heartbeat"``).
+                                 billing's low-water runway (``trigger="heartbeat"``);
+                                 or (0.7.0) the ORG's available funds fell to its low-balance
+                                 threshold (``trigger="balance_threshold"``, no ``reservation_id``;
+                                 ``event.is_org_level`` is True, ``event.threshold`` /
+                                 ``event.available`` carry the numbers).
   * ``billing.funds_exhausted``  the org's funds no longer cover the usage:
         - ``trigger="heartbeat"``        the resource is STILL RUNNING and further runtime is debt;
         - ``trigger="commit_overrun"``   a stop cost more than the hold + funds (already stopped);
@@ -53,6 +57,11 @@ BILLING_EVENT_NAMESPACE = "billing"
 TRIGGER_HEARTBEAT = "heartbeat"
 TRIGGER_COMMIT_OVERRUN = "commit_overrun"
 TRIGGER_SETTLEMENT_DEBT = "settlement_debt"
+#: 0.7.0: billing.funds_low for the ORG, not a resource — the org's available funds fell to or below
+#: its low-balance threshold (once per crossing). No reservation_id; ``FundsEvent.is_org_level`` is
+#: True and it reaches ``on_low`` like any funds_low (a ResourceMeter hook gets ``run=None``).
+#: Same value as the Go library's ``billing.TriggerBalanceThreshold``.
+TRIGGER_BALANCE_THRESHOLD = "balance_threshold"
 
 DEFAULT_DEDUP_TTL_SECONDS = 3600.0
 
@@ -78,6 +87,7 @@ class DispatchResult(str, Enum):
 _MONEY_FIELDS = (
     "accrued", "hold_amount", "available", "hourly_rate",
     "actual_cost", "reserved_amount", "unfunded_overrun", "new_balance",
+    "threshold",   # 0.7.0: the org's low-balance threshold on an org-level funds_low
 )
 
 
@@ -143,12 +153,23 @@ class FundsEvent:
     new_balance: Optional[Decimal] = None
     settlement_key: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict, compare=False)
+    #: 0.7.0 (appended last so positional construction is unchanged): the org's low-balance
+    #: threshold on an org-level funds_low (``trigger="balance_threshold"``); ``available`` is then
+    #: the org's available funds. None when billing did not send it. Same as Go ``FundsEvent.Threshold``.
+    threshold: Optional[Decimal] = None
 
     @property
     def is_running_resource(self) -> bool:
         """True only for heartbeat-triggered events: the resource is still running NOW.
         commit_overrun / settlement_debt describe a resource that has already stopped."""
         return self.trigger == TRIGGER_HEARTBEAT
+
+    @property
+    def is_org_level(self) -> bool:
+        """0.7.0: True for an event about the org's funds rather than one reservation (no
+        reservation_id — e.g. ``trigger="balance_threshold"``). A ResourceMeter hook then receives
+        ``run=None``. Same as Go ``FundsEvent.IsOrgLevel()``."""
+        return self.reservation_id is None
 
     @property
     def is_debt(self) -> bool:
@@ -162,15 +183,18 @@ class FundsEvent:
         return f"{subject}|{self.event_type}|{self.trigger}"
 
 
-def _unwrap(message: Any) -> Optional[Dict[str, Any]]:
+def _unwrap(message: Any, exact_numbers: bool = False) -> Optional[Dict[str, Any]]:
     """The inner event dict from an SQS message, an SNS envelope, JSON text/bytes or a dict.
-    None when the shape is not an event at all. Raises ValueError for undecodable JSON."""
+    None when the shape is not an event at all. Raises ValueError for undecodable JSON.
+    ``exact_numbers`` (0.7.0): JSON numbers with a fraction decode as ``Decimal`` (their exact text),
+    used only to read money fields — ``.raw`` keeps the earlier decoding."""
     obj = message
     for _ in range(4):
         if isinstance(obj, (bytes, bytearray)):
             obj = obj.decode("utf-8")
         if isinstance(obj, str):
-            obj = json.loads(obj)  # ValueError (JSONDecodeError) on garbage
+            # ValueError (JSONDecodeError) on garbage
+            obj = json.loads(obj, parse_float=Decimal) if exact_numbers else json.loads(obj)
         if not isinstance(obj, dict):
             return None
         if "event_type" in obj:
@@ -202,7 +226,9 @@ def parse_funds_event(message: Any) -> Optional[FundsEvent]:
     org_id = _text(raw.get("org_id"))
     if org_id is None:
         raise ValueError(f"{kind.event_type} without org_id")
-    money = {name_: _money(raw, name_) for name_ in _MONEY_FIELDS}
+    # 0.7.0: money from the exact number text (a JSON number never goes through float).
+    exact = _unwrap(message, exact_numbers=True) or raw
+    money = {name_: _money(exact, name_) for name_ in _MONEY_FIELDS}
     return FundsEvent(
         kind=kind,
         event_type=kind.event_type,

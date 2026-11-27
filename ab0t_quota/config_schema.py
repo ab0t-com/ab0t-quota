@@ -8,7 +8,9 @@ Scope, deliberately narrow (design §3 + T-19's recorded verification):
     a mistyped `redis_ur` was silently ignored before this module);
   * comment keys (`$…` / `_…`) are always allowed;
   * every OTHER top-level block stays permissive (forward-compat — Go's
-    `Extra` map behaves the same), validated by its own loader as today.
+    `Extra` map behaves the same), validated by its own loader as today —
+    except two money options checked here when present (0.7.0):
+    `tiers[].default_limits` and `pricing.products.<product>.funding_sources`.
 
 `null ≠ absent ≠ invalid` is the RESOLVER's job on the parsed dict
 (ab0t_quota/resolve.py); this module only rejects *invalid*.
@@ -103,6 +105,49 @@ def validate_config(config: Mapping[str, Any]) -> None:
     tiers = config.get("tiers")
     if tiers is not None and not isinstance(tiers, list):
         problems.append("tiers: must be an array of tier objects")
+
+    # 0.7.0 — the two client-declared billing options are checked here so a typo is a startup
+    # error listed with everything else, never a silent widening of what may pay (funding_sources)
+    # or a cap that silently means "unlimited" (default_limits: 0). Rules: billing_options.py.
+    from .billing_options import validate_default_limits, validate_funding_sources
+    from .money import MoneyError, config_money
+    if isinstance(tiers, list):
+        for i, tier in enumerate(tiers):
+            if isinstance(tier, Mapping) and tier.get("default_limits") is not None:
+                try:
+                    validate_default_limits(tier["default_limits"],
+                                            where=f"tiers[{i}].default_limits")
+                except ValueError as e:
+                    problems.append(str(e))
+    pricing = config.get("pricing")
+    products = pricing.get("products") if isinstance(pricing, Mapping) else None
+    if isinstance(products, Mapping):
+        for product_id, product in products.items():
+            if isinstance(product, Mapping) and "funding_sources" in product:
+                try:
+                    validate_funding_sources(
+                        product["funding_sources"],
+                        where=f"pricing.products.{product_id}.funding_sources")
+                except ValueError as e:
+                    problems.append(str(e))
+            # 0.7.0 — money is exact: a declared price with more than 6 decimal places (or a JSON
+            # number a double cannot carry exactly) is a load error, never a silently rounded
+            # price. Presence/positivity stay the meter's / BudgetChecker's checks.
+            variants = product.get("variants") if isinstance(product, Mapping) else None
+            if isinstance(variants, Mapping):
+                for variant_id, variant in variants.items():
+                    if not isinstance(variant, Mapping):
+                        continue
+                    for price_key in ("price_per_hour", "allocation_price"):
+                        raw = variant.get(price_key)
+                        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+                            continue
+                        try:
+                            config_money(raw, where=(f"pricing.products.{product_id}.variants."
+                                                     f"{variant_id}.{price_key}"))
+                        except MoneyError as e:
+                            if e.kind in ("precision", "range"):
+                                problems.append(str(e))
 
     # `resources` stays permissive on shape (ResourceDef validates the rest at
     # load), but the customer-facing copy fields are checked here: a mistyped

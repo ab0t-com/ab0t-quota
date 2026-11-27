@@ -1,5 +1,193 @@
 # Changelog
 
+## [0.7.0] — 2026-11-27 — No built-in tiers; one env-name family; lifecycle events over HTTPS, wired automatically; money is never a float
+
+A MINOR release: one default changed (the retired `DEFAULT_TIERS`) and three behaviours changed for
+some services — read **Upgrading from 0.6.10** first. No method signature changed incompatibly;
+every new parameter is optional and omitted means the 0.6.10 request. A copy-paste notice for your
+team: `migrations/v0.6.10-to-v0.7.0/CLIENT_NOTICE.md`.
+
+### Upgrading from 0.6.10
+
+| What | 0.6.10 | 0.7.0 | Who must act |
+|---|---|---|---|
+| `ab0t_quota.tiers.DEFAULT_TIERS` | a built-in four-tier catalog written for one particular service | still imports; **any use raises `QuotaConfigError` (QUOTA-CFG-004)** naming the fix; `QuotaEngine(tiers=DEFAULT_TIERS)` refuses at construction | anyone who imports `DEFAULT_TIERS` (a service, or its tests) |
+| Billing / payment env names | `AB0T_MESH_BILLING_API_KEY` / `AB0T_MESH_PAYMENT_API_KEY` / `AB0T_MESH_{BILLING,PAYMENT}_URL`, then `AB0T_MESH_API_KEY` | the names `authsetup connect` prints come **first**: `BILLING_SERVICE_API_KEY`, `PAYMENT_SERVICE_API_KEY`, `BILLING_SERVICE_URL`, `PAYMENT_SERVICE_URL`; the old names still work (one deprecation warning per process each); `AB0T_MESH_API_KEY` stays the last fallback | anyone whose environment sets a canonical name to a DIFFERENT value than the old one (the canonical one now wins; a warning says so) |
+| Lifecycle emitter (`app.state.quota_emitter`) | built only when `billing_integration.cost_resource_key` is set | built whenever `enable_paid=True` and a billing API key is set; `cost_resource_key` only turns on the cost auto-record. Off switch: `"billing_integration": {"lifecycle": false}` | services with a billing key and no `cost_resource_key`: at startup the library now resolves a durable outbox store for it (DynamoDB table `ab0t_quota_outbox`, or a durable Redis). If none is available the service still starts, lifecycle billing is OFF and an ERROR names the fix |
+| Lifecycle transport with no SNS topic | money events could only settle late through `/settle`; heartbeats and starts were voided | events go to billing over HTTPS (`POST /billing/{org_id}/lifecycle-events`, same key as reserve) when the emitter has a billing client (setup_quota always gives it one when a billing key is set). `LifecycleEmitter(transport="sns")` restores 0.6.10 exactly | nothing, unless you relied on topic-less events NOT reaching billing |
+| `outbox.sns_topic_arn` in quota-config.json | resolved into the startup plan but not passed to the emitter `setup_quota` built (only the env var reached it) | passed to the emitter | services that declare the topic only in config: events now publish to it |
+| Money values | several money parameters were typed `float` and sent as JSON numbers (top-up, promotional credit, credit grant, the signup and subscription-invoice grants); the lifecycle cost record used float time | **every amount is an exact `Decimal`** and goes on the wire as a JSON **string**; pass `Decimal`, `str` or `int`. A `float` still works (converted via `str(value)`, never `Decimal(value)`) with ONE `DeprecationWarning` per process. Amounts the library COMPUTES (rate × time, the meter's hold estimate) **round UP to 6 decimal places** (away from zero — at most one micro-unit, $0.000001), the same rule billing uses, so the library's number equals billing's | anyone passing floats as money (works, warns); anyone whose `pricing.products` declares a price with **more than 6 decimal places** (now refused at startup) |
+
+What to do:
+- **`DEFAULT_TIERS` users:** declare your tiers in your own `quota-config.json` and use
+  `load_tiers(config)`. To keep the exact 0.6.10 values, export them once (command in the client
+  notice). Tests: build a `dict[str, TierConfig]` with the limits the test needs.
+- **Env:** rename `AB0T_MESH_BILLING_API_KEY` → `BILLING_SERVICE_API_KEY`,
+  `AB0T_MESH_PAYMENT_API_KEY` → `PAYMENT_SERVICE_API_KEY`, `AB0T_MESH_BILLING_URL` →
+  `BILLING_SERVICE_URL`, `AB0T_MESH_PAYMENT_URL` → `PAYMENT_SERVICE_URL` when convenient. If both
+  are set, make them equal (or remove the old one).
+- **Lifecycle:** nothing, if you meter resources (it now just works without a topic). If you do not
+  meter anything and do not want the outbox at all, set `"billing_integration": {"lifecycle": false}`.
+- **Money:** pass amounts as `Decimal("12.50")` or `"12.50"` (or an `int`), not `12.5`. A float
+  keeps working with a deprecation warning; a float that carries binary noise (e.g. `0.1 + 0.2` =
+  `0.30000000000000004`) is sent as that text and billing may refuse it. Write prices in
+  `pricing.products` with at most 6 decimal places (a string is always exact; a JSON number must
+  have at most 15 significant digits).
+
+### Changed
+- **`DEFAULT_TIERS` retired (the library carries no client's tiers).** `ab0t_quota/tiers.py` now
+  holds a placeholder that refuses every read with QUOTA-CFG-004 and a remedy; `repr()` is safe.
+  Nothing in the library used the old catalog (a missing `tiers` array was already a startup
+  error); the refusal protects services that imported it explicitly. Chosen over shipping a smaller
+  "generic" catalog, which would have silently changed those services' limits.
+- **One env-name family for billing / payment** (new module `ab0t_quota.mesh_env`). Precedence:
+  `<SVC>_SERVICE_API_KEY` > `AB0T_MESH_<SVC>_API_KEY` (deprecated) > `AB0T_MESH_API_KEY`;
+  `<SVC>_SERVICE_URL` > `AB0T_MESH_<SVC>_URL` (deprecated) > the built-in default. Used by the paid
+  surface, the tier provider, the catalog publish and the default signup-credit handler. Bridge
+  mode still reads `AB0T_MESH_API_KEY` (unchanged).
+- **The lifecycle emitter is wired whenever billing is configured** (see the table). With no
+  transport at all (no topic and no billing key) the startup log says so at ERROR with the fix.
+- **`ResourceMeter` accepts an emitter that reaches billing over HTTPS.** The construction refusal
+  is now for an emitter with no transport (neither a topic nor a billing client); custom emitters
+  without `transport_configured` are judged on `topic_configured` as before.
+
+- **Money is exact end to end.** One rule, shared with the Go library and billing: an amount is an
+  exact decimal with at most 6 decimal places (0.000001); rounding happens only where a cost is
+  COMPUTED (price × time), and it is **ROUND_UP to 6 places** — away from zero, so a genuine
+  remainder beyond the 6th place adds at most one micro-unit ($0.000001) and an exact result is
+  never changed; this is billing's rule, so a cost the library computes equals the cost billing
+  computes. No amount is computed with or sent as a binary float.
+  - Request bodies carry money as JSON strings: `PaymentServiceClient.create_topup_session`,
+    `BillingServiceClient.apply_promotional_credit` / `apply_credit_grant` (`amount`,
+    `rollover_max`), the reserve `estimated_cost`, the commit `hourly_rate` / `allocation_fee`,
+    `record_resource_usage` `cost` / `platform_fee`, the default signup-credit handler and the
+    subscription-invoice credit grant (both used to send JSON numbers). A `Decimal` / `str` is sent
+    exactly as given (`Decimal("0.10")` → `"0.10"`).
+  - The lifecycle emitter's monthly-cost auto-record is exact (rate × elapsed time in integers,
+    ROUND_UP, plus the fee); it used to go through float seconds. The quota counter it feeds
+    is unchanged.
+  - `ResourceMeter`: the hold estimate (`allocation_fee + hourly_rate × hold_hours`) rounds
+    ROUND_UP to 6 places; an explicit `hourly_rate` / `allocation_fee` / `estimated_cost`
+    with more than 6 decimal places is refused (`MeterConfigError`) before any money moves.
+  - Prices in `pricing.products` with more than 6 decimal places — or a JSON number with more than
+    15 significant digits, which a double cannot carry exactly — are refused at config load
+    (QUOTA-CFG-006), by `ResourceMeter` (`strict_price_book`) and by `BudgetChecker`.
+  - The top-up route (`POST {prefix}/payments/topup`) reads `amount` as an exact decimal (a JSON
+    string or number); more than 6 decimal places is a 422.
+  - `FakeBilling` balances and holds are exact the same way.
+  - Lifecycle events: a float rate/fee is sent as its text (deprecated); any other value is sent
+    exactly as before — an event that settles a hold is never refused locally.
+
+### Fixed — edge cases (money text, event ids, webhook signatures)
+- **Money on the wire is always fixed-point**: `money_text` (every request body) and the lifecycle
+  events' money fields never send an exponent or `-0` — `Decimal("1E+3")` → `"1000"`, float `1e-07` →
+  `"0.0000001"`, `Decimal("-0.00")` → `"0.00"` (they sent `"1E+3"`, `"1E-7"`, `"-0.00"`). Same values.
+- **Absurd amounts are refused at once**: `to_money` refuses |x| ≥ 1e31 (`range`) and nonzero digits
+  past the 100th decimal place (`precision`); a zero with such an exponent is 0. Before,
+  `"1e999999999"` was accepted and writing it out allocated ~1 GB. `parse_money` judges a huge text
+  from its digit count (a 5000-digit amount raised `ValueError` instead of `MoneyError`).
+- **A pre-0.7 outbox intent without an `event_id` gets ONE stable id for every event type**
+  (`evt_` + uuid5 of `"{key}:{emitted_at}"`, the Go library's rule): a one-shot intent without a
+  reservation id got a new random id on every retry. Shared golden table with the Go library.
+- **`X-Event-Signature` parsing matches the Go receiver**: only the `sha256=` label is stripped (another
+  label was accepted), hex is case-insensitive (UPPERCASE was refused), a non-hex value is refused (a
+  non-ASCII header raised a 500).
+
+- **One auth event → at most one sign-up gift, under any dedup rule** (money): the default handler
+  keys the gift on the source event too (`compose_source_event_grant_key`, a durable ledger row written
+  on success; `grant_initial_credit_for_user(..., source_event_id=)`). A company that changes
+  `credit_grant.dedup` and re-handles an already-granted event no longer grants it twice; new events
+  follow the new rule; the billing request is unchanged. The default handler also uses the receiver's
+  durable ledger (it used the in-process fallback, lost on restart).
+
+### Added — webhook verification (edge cases)
+- **Standard Webhooks verification** in the auth-event receiver: when a delivery carries
+  `webhook-id` / `webhook-timestamp` / `webhook-signature` (the auth service sends them, with one
+  token per secret during a rotation), all three must be present and verify — the timestamp within
+  300 s of now, either side (exactly 300 s is accepted) — else **401, even if `X-Event-Signature` is
+  valid**: a stale timestamp is a replay. Without them, `X-Event-Signature` decides as before.
+  `auth_events.check_standard_webhook`, `standard_webhook_key`, `verify_hmac_any`;
+  `make_router(..., previous_secrets=, standard_tolerance_seconds=300, clock=)`.
+- **Secret rotation**: `AB0T_AUTH_WEBHOOK_SECRET_PREVIOUS` (comma-separated, the Go library's name) —
+  deliveries signed with a previous secret are accepted during a rotation (Python accepted only one
+  secret).
+
+### Fixed — packaging
+- **`[billing]` now installs `boto3`** (`boto3>=1.28`, also in `[all]`). In 0.6.10 the SNS lifecycle
+  transport's client came only with `[dynamo]` / `[all]`, so a service that installed
+  `ab0t-quota[billing]` and metered over SNS lost every lifecycle event — each one failed with only a
+  WARNING (`heartbeat emit failed … No module named 'boto3'`). Reinstall with the extra.
+- **The emitter refuses at construction instead of dropping events**: `LifecycleEmitter` (and so
+  `setup_quota` and `ResourceMeter`, which need one) raises `LifecycleDependencyError` (new, exported
+  from `ab0t_quota.billing`) when an SNS topic is configured and `boto3` cannot be imported; the
+  message names the fix. Not affected: no topic (events go over HTTPS), or `transport="https"`.
+- **`httpx` is a core dependency.** `import ab0t_quota` always imports it; 0.6.10 declared it only in
+  extras, so a plain install could not be imported.
+- A packaging test checks `pyproject.toml` against the source: everything `import ab0t_quota` imports
+  is a core dependency; everything `ab0t_quota.billing` and the SNS transport import is core or in
+  `[billing]`.
+- **Release gate**: publishing a tag now builds the wheel and installs it into a fresh venv per
+  install shape (no extra, `[billing]`, `[all]`), then imports and constructs what each shape promises
+  (`scripts/packaging-gate.sh`, check 10 of `scripts/pre-publish.sh`; see `RELEASE.md`).
+
+### Added — all opt-in or automatic; omitted = the 0.6.10 request
+- **`ab0t_quota.money`** (also re-exported from `ab0t_quota.billing`): `to_money` (the boundary
+  converter), `parse_money` (strict: at most 6 decimal places, |amount| ≤ 9,007,199,254.740991),
+  `exact_money`, `format_money` (canonical text), `money_from_micros` / `money_to_micros`,
+  `cost_for(rate, duration)` (hourly rate × time, ROUND_UP to 6 places, computed in integers),
+  `round_money` (ROUND_UP to 6 places), `MoneyError`; `MONEY_ROUNDING` is `decimal.ROUND_UP`.
+  The behaviour is pinned by a golden file of cases shared with the Go library (tie and non-tie
+  rows where ROUND_UP differs from HALF_EVEN and HALF_UP, and negative rates, which round away
+  from zero).
+- `PlanPrice.amount_decimal` / `SubscriptionItem.amount_decimal` — the exact `Decimal` of an
+  upstream amount. `amount` stays a float so response shapes do not change.
+- **HTTPS lifecycle transport** in `LifecycleEmitter`: new keyword-only `lifecycle_client=`
+  (default: `settlement_client`), `transport="auto"|"sns"|"https"`, `https_retries=2`,
+  `https_backoff_seconds=0.5`; read-only `transport` / `transport_configured`. 200
+  `{"accepted": true}` = delivered; 503/502/504/408/429/transport errors = retried in-call, then
+  PENDING in the durable outbox for the drain (the drain stops a pass at the first unanswered POST);
+  other 4xx = the pre-0.7 undeliverable path (a terminal event settles via `/settle`, others are
+  voided + alerted; reason `publish_refused`, the same string as the Go library). Every event now carries an `event_id` fixed at emit time and kept across
+  retries (intents written by an older process get a stable derived id).
+- **`BillingServiceClient.post_lifecycle_event(org_id, event)`.**
+- **Funding sources per product**: `pricing.products.<product>.funding_sources` (any of `balance`,
+  `subscription_credit`, `credit_balance`; absent = every bucket). `ResourceMeter` and
+  `BudgetChecker` send it on every reserve for that product; `reserve_funds_result(...,
+  funding_sources=)` / `reserve_funds(..., funding_sources=)` take it explicitly;
+  `ReserveResult.funding_sources` carries billing's echo when it sends one. Validated at config load
+  (QUOTA-CFG-006), at `ResourceMeter` construction and before any request. Needs a billing that
+  supports the option.
+- **Tier money caps**: `tiers[].default_limits` (`daily_limit` / `monthly_limit`, USD, each > 0 or
+  `null` to clear) → sent as billing's `default_limits` whenever the library sets an org's tier
+  (checkout completion, webhook fallback). `BillingServiceClient.set_tier(..., default_limits=)`.
+  `0`, unknown keys and non-numbers are refused at config load (QUOTA-CFG-006).
+- `FakeBilling.reserve_funds_result` / `reserve_funds` accept `funding_sources` (recorded in
+  `reserve_calls` only when sent; `FakeReservation.funding_sources`).
+- New pure module `ab0t_quota.billing_options` (`FUNDING_SOURCES`, `validate_funding_sources`,
+  `validate_default_limits`), re-exported from `ab0t_quota.billing.clients`.
+- **Org-level `billing.funds_low`** (same as the Go library): billing may send `funds_low` with
+  `trigger="balance_threshold"` and no `reservation_id` when an ORG's available funds fall to its
+  low-balance threshold. `FundsEvent.threshold` (exact `Decimal`, appended last — positional
+  construction unchanged), `FundsEvent.is_org_level`, `funds_events.TRIGGER_BALANCE_THRESHOLD`. It
+  reaches `on_low` / `on_funds_low` like any funds_low (a `ResourceMeter` hook gets `run=None`) and
+  dedups per org. `FakeBilling.org_funds_low_payload(org_id, **fields)` /
+  `trigger_org_funds_low(org_id, **fields)` send it in tests.
+- **`enforcement.allow_unknown_tier`** (default `false`; the Go library's key, same meaning): with
+  `true`, a tier provider that FAILS (or returns no tier) at `check()` / `acquire()` is admitted
+  without a limit — decision `UNLIMITED`, reason `tier_unresolved`, a WARNING each time — instead of
+  the default fail-closed error (the middleware's 503). A resolved tier id that is not in your config
+  is still `tier_not_in_config` (denied). Leave it off wherever admitted work costs money.
+
+### Deprecated
+- `BillingServiceClient.commit_reservation()` — without `actual_usage` (its default) billing cannot
+  accept the request and the method returns `False`, indistinguishable from "not found" or "billing
+  down". Use `commit_reservation_result()`. Behaviour unchanged.
+- `AB0T_MESH_BILLING_API_KEY`, `AB0T_MESH_PAYMENT_API_KEY`, `AB0T_MESH_BILLING_URL`,
+  `AB0T_MESH_PAYMENT_URL` — see above. Still read in 0.7.x.
+- **A `float` as money**, anywhere the library takes an amount (client methods, `ResourceMeter`,
+  `LifecycleEmitter`, `FakeBilling`, the legacy `initial_credits` dict). Still accepted in 0.7.x:
+  converted via `str(value)`, one `DeprecationWarning` per process. Pass `Decimal`, `str` or `int`.
+
 ## [0.6.10] — 2026-11-23 — Drop-in metered resources, typed billing answers, cancellation-safe HTTP clients
 
 **This is the first tag since 0.6.7.** 0.6.8 and 0.6.9 (below) were never tagged; their changes ship

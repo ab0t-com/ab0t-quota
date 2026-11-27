@@ -35,6 +35,13 @@ _ENV_METHODS = ("get", "setdefault", "pop")
 
 # name -> (justification, licensed-by)
 ALLOWLIST = {
+    # 0.7.0: ONE env-name family = the names `authsetup connect billing` prints
+    # (`<PREFIX>_SERVICE_URL` / `<PREFIX>_SERVICE_API_KEY`), read first; the old AB0T_MESH_* names stay as a deprecated
+    # fallback. Unprefixed by design, so clients can copy what the setup tool prints.
+    "BILLING_SERVICE_URL":     ("canonical billing URL (0.7.0), read in mesh_env.py only", "0.7.0 env-name family"),
+    "BILLING_SERVICE_API_KEY": ("canonical billing key (0.7.0), read in mesh_env.py only; value never logged", "0.7.0 env-name family"),
+    "PAYMENT_SERVICE_URL":     ("canonical payment URL (0.7.0), read in mesh_env.py only", "0.7.0 env-name family"),
+    "PAYMENT_SERVICE_API_KEY": ("canonical payment key (0.7.0), read in mesh_env.py only; value never logged", "0.7.0 env-name family"),
     "AWS_ENDPOINT_URL": ("AWS SDK's own documented contract (LocalStack/dev override); "
                          "deletion test: the SDK resolves it anyway", "ENV-04 scope ruling / T-4"),
     "AWS_REGION":       ("AWS SDK region chain (ECS/EKS/IRSA-injected); deferred, logged",

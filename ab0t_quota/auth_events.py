@@ -52,6 +52,8 @@ from typing import Any, Awaitable, Callable, Optional
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
 
+from .money import money_text, to_money
+
 logger = logging.getLogger(__name__)
 
 WEBHOOK_PATH = "/_webhooks/auth"
@@ -141,23 +143,116 @@ def clear_handlers() -> None:
 # HMAC verify
 # ---------------------------------------------------------------------------
 
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
+
+
 def verify_hmac(body: bytes, signature: Optional[str], secret: str) -> bool:
     """Constant-time HMAC-SHA256 verify. Auth signs with the secret set
-    at subscription-create time. Accepts `sha256=<hex>` or `<hex>`."""
+    at subscription-create time. Accepts `sha256=<hex>` or `<hex>`.
+
+    0.7.0 (edge cases, same as the Go receiver): ONLY the `sha256=` label is stripped (`sha1=…`,
+    `md5=…`, `SHA256=…` are refused, they were accepted), the hex is case-insensitive (UPPERCASE
+    hex was refused), and anything that is not 64 hex digits is refused before comparing (a
+    non-ASCII header used to raise TypeError in compare_digest → 500)."""
     if not signature or not secret:
         return False
+    sig = signature[len("sha256="):] if signature.startswith("sha256=") else signature
+    if not _HEX64.match(sig):
+        return False
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    sig = signature.split("=", 1)[1] if "=" in signature else signature
-    return hmac.compare_digest(expected, sig)
+    return hmac.compare_digest(expected, sig.lower())
+
+
+def verify_hmac_any(body: bytes, signature: Optional[str], secrets: "list[str] | tuple[str, ...]") -> bool:
+    """`verify_hmac` against each configured secret (current first, then the previous ones of a
+    rotation); empty entries never verify anything."""
+    return any(verify_hmac(body, signature, s) for s in secrets if s)
+
+
+# ---------------------------------------------------------------------------
+# Standard Webhooks verify (0.7.0) — the auth service's `webhook-*` headers
+# ---------------------------------------------------------------------------
+# Auth signs every delivery twice: X-Event-Signature over the body only (no timestamp → no replay
+# protection), and the Standard Webhooks headers (standardwebhooks.com):
+#   webhook-id        = the event id
+#   webhook-timestamp = unix seconds of THIS attempt
+#   webhook-signature = space-separated "v1,<base64 HMAC-SHA256(key, '{id}.{timestamp}.{body}')>" tokens —
+#                       the current secret first, then the previous one while a rotation window is open.
+# Key: strip "whsec_" and base64-decode (standard alphabet, padded; CR/LF ignored); if that is not valid
+# base64, the secret's UTF-8 bytes are the key. Same contract as the Go library
+# (authevents.VerifyStandardWebhook); shared golden tests/webhook_signature_golden_20261126.json.
+
+STANDARD_HEADER_ID = "webhook-id"
+STANDARD_HEADER_TIMESTAMP = "webhook-timestamp"
+STANDARD_HEADER_SIGNATURE = "webhook-signature"
+#: Standard Webhooks' default: accept a timestamp within 5 minutes of now, either side.
+DEFAULT_STANDARD_TOLERANCE_SECONDS = 300
+_TIMESTAMP = re.compile(r"[0-9]{1,15}\Z")
+
+
+def standard_webhook_key(secret: str) -> bytes:
+    """The HMAC key of a Standard Webhooks secret (the auth service's rule)."""
+    import base64
+    import binascii
+    body = secret[len("whsec_"):] if secret.startswith("whsec_") else secret
+    try:
+        return base64.b64decode(body.replace("\r", "").replace("\n", ""), validate=True)
+    except (binascii.Error, ValueError):
+        return secret.encode()
+
+
+def check_standard_webhook(body: bytes, msg_id: Optional[str], timestamp: Optional[str],
+                           signature_header: Optional[str], secrets, *, now: Optional[float] = None,
+                           tolerance_seconds: float = DEFAULT_STANDARD_TOLERANCE_SECONDS) -> Optional[str]:
+    """Verify one Standard Webhooks delivery. Returns None when it verifies, else the reason:
+    ``"malformed_timestamp"`` (not 1-15 ASCII digits), ``"timestamp_out_of_tolerance"``
+    (|now − timestamp| > tolerance — a replay or a skewed clock), ``"signature_mismatch"`` (no
+    ``v1`` token matches any non-empty secret). Checked in that order; constant-time compare."""
+    import base64
+    import time as _time
+    ts = timestamp or ""
+    if not _TIMESTAMP.match(ts):
+        return "malformed_timestamp"
+    current = _time.time() if now is None else now
+    if abs(current - int(ts)) > tolerance_seconds:
+        return "timestamp_out_of_tolerance"
+    signed = f"{msg_id or ''}.{ts}.".encode() + body
+    tokens = []
+    for tok in (signature_header or "").split():
+        version, sep, sig = tok.partition(",")
+        if sep and version == "v1":
+            tokens.append(sig.encode())
+    for secret in secrets:
+        if not secret:
+            continue
+        want = base64.b64encode(hmac.new(standard_webhook_key(secret), signed, hashlib.sha256).digest())
+        if any(hmac.compare_digest(want, t) for t in tokens):
+            return None
+    return "signature_mismatch"
 
 
 # ---------------------------------------------------------------------------
 # Webhook receiver
 # ---------------------------------------------------------------------------
 
-def make_router(*, webhook_secret: str, ledger_store: Any = None) -> APIRouter:
+def make_router(*, webhook_secret: str, ledger_store: Any = None,
+                previous_secrets: "list[str] | tuple[str, ...]" = (),
+                standard_tolerance_seconds: float = DEFAULT_STANDARD_TOLERANCE_SECONDS,
+                clock: Optional[Callable[[], float]] = None) -> APIRouter:
     """Build the webhook receiver router. Mounted by setup_quota under
     the consumer's `/api/quotas` prefix.
+
+    0.7.0 (keyword-only, optional — omitted = the 0.6.10 receiver for every sender that does not
+    send Standard Webhooks headers):
+      - ``previous_secrets``: also accepted during a secret ROTATION (auth cannot change a
+        subscription's secret, so a rotation re-creates it; deliveries signed with the old one may
+        still arrive). setup_quota reads ``AB0T_AUTH_WEBHOOK_SECRET_PREVIOUS`` (comma-separated) —
+        the Go library's name. Empty entries are ignored.
+      - Standard Webhooks headers (``webhook-id`` / ``-timestamp`` / ``-signature``): when ANY of
+        them is present they must ALL be present and verify — within ``standard_tolerance_seconds``
+        (default 300) of ``clock()`` and under one of the secrets — else 401, even if
+        X-Event-Signature is valid (a present-but-stale timestamp is exactly a replay). With none
+        of them, X-Event-Signature decides, as before.
 
     Behavior:
       - 401 if HMAC missing/invalid.
@@ -171,6 +266,7 @@ def make_router(*, webhook_secret: str, ledger_store: Any = None) -> APIRouter:
     persistence + auto-retry. Plain handlers run as before.
     """
     router = APIRouter()
+    secrets = tuple(s for s in (webhook_secret, *previous_secrets) if s)
 
     @router.post(WEBHOOK_PATH, include_in_schema=False)
     async def on_auth_webhook(
@@ -179,9 +275,22 @@ def make_router(*, webhook_secret: str, ledger_store: Any = None) -> APIRouter:
         x_webhook_signature: Optional[str] = Header(None),  # legacy publisher
     ):
         body = await request.body()
-        sig = x_event_signature or x_webhook_signature
-        if not verify_hmac(body, sig, webhook_secret):
-            raise HTTPException(status_code=401, detail="invalid signature")
+        std_id = request.headers.get(STANDARD_HEADER_ID)
+        std_ts = request.headers.get(STANDARD_HEADER_TIMESTAMP)
+        sig_lines = request.headers.getlist(STANDARD_HEADER_SIGNATURE)
+        std_sig = " ".join(sig_lines) if sig_lines else None
+        if std_id is not None or std_ts is not None or std_sig is not None:
+            reason = ("missing_standard_header" if None in (std_id, std_ts, std_sig) else
+                      check_standard_webhook(body, std_id, std_ts, std_sig, secrets,
+                                             now=(clock() if clock else None),
+                                             tolerance_seconds=standard_tolerance_seconds))
+            if reason is not None:
+                logger.warning("auth-event webhook refused (Standard Webhooks): %s", reason)
+                raise HTTPException(status_code=401, detail="invalid signature")
+        else:
+            sig = x_event_signature or x_webhook_signature
+            if not verify_hmac_any(body, sig, secrets):
+                raise HTTPException(status_code=401, detail="invalid signature")
 
         try:
             payload = json.loads(body)
@@ -558,19 +667,34 @@ def compose_credit_dedup_key(
     return f"{prefix}:user:{user_id}:{tier_id}"
 
 
+def compose_source_event_grant_key(event_id: str) -> str:
+    """0.7.0 — the durable ledger key of "this source EVENT already produced a sign-up grant".
+    Independent of the dedup RULE, so re-handling one event after the company changes its rule
+    (per_user_per_tier → per_org_global, …) can never grant a second time; a NEW event follows
+    whatever rule is configured. Same key as the Go library (``authevents.SourceEventGrantKey``)."""
+    return f"credit_grant_event:{event_id}"
+
+
 async def grant_initial_credit_for_user(
     user_id: str,
     org_id: str,
     *,
-    initial_credits: dict[str, float],
+    initial_credits: dict[str, Any],  # tier_id -> amount (Decimal / str / int; float deprecated)
     tier_provider: Any,
     redis: Any,
     billing_url: str,
     billing_api_key: str,
     tier_registry: Optional[dict[str, Any]] = None,
     ledger_store: Any = None,
+    source_event_id: Optional[str] = None,
 ) -> None:
     """Grant the configured signup credit for the user's tier, idempotently.
+
+    0.7.0 — ``source_event_id`` (the auth event's id; the default handler passes it): the grant is
+    ALSO keyed on the source event (``compose_source_event_grant_key``, a durable ledger row written
+    on success), so one event produces at most one grant under ANY dedup rule — a company that
+    changes ``credit_grant.dedup`` and re-handles an old event does not grant twice. New events
+    follow the new rule. Omitted = exactly the previous behaviour; the billing request is unchanged.
 
     Resolution order (per ticket 20260516_paid_plan_balance_model_gap, D5):
       1. If `tier_registry` is provided AND the tier has a `credit_grant`
@@ -609,14 +733,17 @@ async def grant_initial_credit_for_user(
                 if trigger_val == "signup":
                     tier_grant = grant
 
+    # 0.7.0: amounts are exact Decimals and travel as JSON strings (were float / JSON numbers).
+    # A float in the legacy `initial_credits` dict still works (deprecated; converted via str()).
     if tier_grant is not None:
-        amount = float(tier_grant.amount_per_period)
+        amount = to_money(tier_grant.amount_per_period, name="credit grant amount_per_period")
         destination = getattr(tier_grant.destination, "value", tier_grant.destination)
     else:
         # Legacy path: dict lookup, always credit_balance.
         amount = initial_credits.get(tier_id)
         if not amount:
             return
+        amount = to_money(amount, name=f"initial_credits[{tier_id!r}]")
         destination = "credit_balance"
 
     if not amount:
@@ -656,6 +783,15 @@ async def grant_initial_credit_for_user(
     # here instead of a double credit. Uses the shared fallback store when the
     # caller supplies none (P1.8), so the durable check always runs.
     store = ledger_store or _get_fallback_ledger_store()
+    event_key = compose_source_event_grant_key(source_event_id) if source_event_id else None
+    if event_key is not None:
+        try:
+            if await store.already_done(dedup_key=event_key):
+                logger.info("credit grant: source event %s already produced a grant (any dedup rule) "
+                            "user=%s org=%s — not granting again", source_event_id, user_id, org_id)
+                return
+        except Exception as e:
+            logger.warning("credit grant source-event dedup check failed user=%s err=%s", user_id, e)
     try:
         if await store.already_done(dedup_key=idempotency_key):
             logger.info("credit grant already recorded (durable ledger) user=%s org=%s key=%s",
@@ -674,7 +810,7 @@ async def grant_initial_credit_for_user(
         # Legacy path: existing /promotional-credit endpoint.
         url = f"{billing_url.rstrip('/')}/billing/{org_id}/promotional-credit"
         body = {
-            "amount": amount,
+            "amount": str(amount),
             "reason": f"initial_credit_{tier_id}",
             "idempotency_key": idempotency_key,
         }
@@ -686,16 +822,16 @@ async def grant_initial_credit_for_user(
         url = f"{billing_url.rstrip('/')}/billing/{org_id}/apply-credit-grant"
         lifecycle_val = getattr(tier_grant.lifecycle, "value", tier_grant.lifecycle)
         body = {
-            "amount": amount,
+            "amount": str(amount),
             "destination": destination,
             "lifecycle": lifecycle_val,
             "idempotency_key": idempotency_key,
             "reason": f"signup_grant_{tier_id}",
         }
         if lifecycle_val == "rollover_capped" and tier_grant.rollover_max_periods is not None:
-            body["rollover_max"] = float(
-                tier_grant.rollover_max_periods * tier_grant.amount_per_period
-            )
+            body["rollover_max"] = money_text(
+                tier_grant.rollover_max_periods * to_money(tier_grant.amount_per_period),
+                name="rollover_max")
 
     try:
         async with httpx.AsyncClient(timeout=10) as client:
@@ -725,6 +861,16 @@ async def grant_initial_credit_for_user(
                     )
                 except Exception as e:
                     logger.warning("credit grant durable dedup mark failed user=%s err=%s", user_id, e)
+                if event_key is not None:
+                    try:
+                        await store.mark_done(
+                            dedup_key=event_key,
+                            source_handler="grant_initial_credit",
+                            source_event_id=source_event_id,
+                            side_effect_id=idempotency_key,
+                        )
+                    except Exception as e:
+                        logger.warning("credit grant source-event mark failed user=%s err=%s", user_id, e)
                 logger.info(
                     "credit granted user=%s org=%s tier=%s amount=%s destination=%s",
                     user_id, org_id, tier_id, amount, destination,
@@ -805,7 +951,7 @@ class PinStore:
 
 def _build_default_credit_grant_handler(
     *,
-    initial_credits: dict[str, float],
+    initial_credits: dict[str, Any],  # tier_id -> amount (Decimal / str / int; float deprecated)
     tier_provider: Any,
     redis: Any,
     billing_url: str,
@@ -814,6 +960,7 @@ def _build_default_credit_grant_handler(
     mesh_api_key: str = "",
     pin_store: Optional[PinStore] = None,
     tier_registry: Optional[dict[str, Any]] = None,
+    ledger_store: Any = None,
 ) -> Handler:
     """Returns a handler that resolves billing org (if pin_store provided)
     then grants initial_credit. Composes the two primitives above.
@@ -854,6 +1001,11 @@ def _build_default_credit_grant_handler(
             billing_url=billing_url,
             billing_api_key=billing_api_key,
             tier_registry=tier_registry,
+            # 0.7.0: the receiver's durable ledger (setup_quota passes it; None = the shared
+            # fallback, as before) and the SOURCE event id — one event, at most one grant under
+            # any dedup rule (the Go handler's GetEventID: event_id, else id, else a content hash).
+            ledger_store=ledger_store,
+            source_event_id=(event.get("event_id") or event.get("id") or _content_hash(event)),
         )
 
     return grant_initial_credit

@@ -26,7 +26,7 @@ customer portal), that needs a mesh credential — see the quickstart.
 
 ## What it does
 
-- **Tier-based limits** — Free, Starter, Pro, Enterprise tiers with per-resource limits
+- **Tier-based limits** — your own tiers (declared in `quota-config.json`) with per-resource limits and optional default money caps
 - **Three counter types** — Gauges (concurrent resources), Rates (sliding-window), Accumulators (monthly spend)
 - **Per-org and per-user enforcement** — Org-level limits with optional per-user sub-quotas
 - **Self-service increase requests** — Users request higher limits, admins approve/deny
@@ -46,12 +46,13 @@ customer portal), that needs a mesh credential — see the quickstart.
 ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git
 
 # With optional extras
+ab0t-quota[billing] @ git+https://github.com/ab0t-com/ab0t-quota.git    # billing/payment surface, ResourceMeter (incl. boto3 for SNS lifecycle events)
 ab0t-quota[webhooks] @ git+https://github.com/ab0t-com/ab0t-quota.git   # httpx for webhook alerts
 ab0t-quota[dynamo] @ git+https://github.com/ab0t-com/ab0t-quota.git     # aioboto3 for DynamoDB persistence
 ab0t-quota[all] @ git+https://github.com/ab0t-com/ab0t-quota.git        # everything
 
 # Pin to a release tag (use the latest tag from the repo's Releases page)
-ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.6.10
+ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.0
 
 # Local development
 pip install -e ".[dev]"
@@ -89,8 +90,11 @@ Since 0.7 a missing `quota-config.json`, a missing `tiers` array, or an
 undeclared Redis is a **startup error naming the fix** — the library declares
 what it needs and never invents infrastructure or policy.
 
-Plus `quota-config.json` next to your service and two env vars
-(`AB0T_MESH_API_KEY`, `AB0T_CONSUMER_ORG_ID`).
+Plus `quota-config.json` next to your service and your mesh credentials as
+env vars: the billing / payment keys `authsetup connect billing|payment`
+prints (`BILLING_SERVICE_API_KEY`, `PAYMENT_SERVICE_API_KEY` — or one shared
+`AB0T_MESH_API_KEY`) and `AB0T_CONSUMER_ORG_ID` for the paid surface. See
+[Billing and payment environment variables](#billing-and-payment-environment-variables).
 
 ### Optional: react to auth events (signups, logins, etc.)
 
@@ -284,18 +288,40 @@ Redis counter** — a manual `SET` is a new lie the next reconcile overwrites, a
 bypasses the drift metric. The counter is a cache of a derived truth; fix the truth (or
 reconcile), not the cache.
 
-## Default tiers
+## Tiers
 
-| Resource | Free | Starter | Pro | Enterprise |
-|----------|------|---------|-----|------------|
-| `sandbox.concurrent` | 1 | 5 | 25 | Unlimited |
-| `sandbox.monthly_cost` | $10 | $100 | $1,000 | Unlimited |
-| `sandbox.gpu_instances` | 0 | 1 | 5 | 50 |
-| `resource.cpu_cores` | 4 | 32 | 256 | 1,000 |
-| `api.requests_per_hour` | 1K | 10K | 50K | 100K |
-| `auth.users_per_org` | 5 | 25 | 100 | 10,000 |
+The library ships **no tier catalog**. Your tiers — their names, limits,
+features, prices and money caps — are your policy: declare them once in the
+`tiers` array of your `quota-config.json` (see
+[`quota-config.example.json`](quota-config.example.json) for the full schema)
+and `setup_quota` loads them. A missing `tiers` array is a startup error
+(`QUOTA-CFG-004`).
 
-Tiers are fully configurable via `quota-config.json`. See [`quota-config.example.json`](quota-config.example.json) for the full schema.
+Up to 0.6.10, `ab0t_quota.tiers.DEFAULT_TIERS` exported a built-in catalog
+written for one particular service. Since 0.7.0 the name still imports, but
+using it raises `QuotaConfigError` (`QUOTA-CFG-004`) naming the fix — it is
+never silently replaced by different limits. If you relied on it, see
+`migrations/v0.6.10-to-v0.7.0/CLIENT_NOTICE.md` for a one-command export of
+the 0.6.10 values into your own config.
+
+### Default money caps per tier (`default_limits`)
+
+A tier may declare default daily / monthly money caps (USD). Whenever the
+library sets an org's tier in billing (checkout completion, the webhook
+fallback), it sends them as billing's `default_limits`:
+
+<!-- doc-exec: fragment (one tier entry, not a whole config — the complete, executable config ships as quota-config.example.json) -->
+```json
+{ "tiers": [ { "tier_id": "free", "display_name": "Free",
+               "limits": { "api.requests_per_hour": 1000 },
+               "default_limits": { "daily_limit": 5, "monthly_limit": 50 } } ] }
+```
+
+Each value must be `> 0` (billing stores `0` as "no cap", so `0` is refused at
+startup rather than silently meaning unlimited); `null` clears a cap a lower
+tier set (e.g. on `pro`: `"monthly_limit": null`). A tier without
+`default_limits` sends exactly the request it always did, and billing leaves the
+account's limits alone.
 
 ## 429 response format
 
@@ -401,6 +427,62 @@ library never invents one):
   "tiers": [ ... ]
 }
 ```
+
+## Billing and payment environment variables
+
+One family of names: the ones `authsetup connect billing` / `authsetup connect
+payment` print when they mint your scoped keys.
+
+| Value | Canonical (0.7.0) | Still read (deprecated) | Last fallback |
+|---|---|---|---|
+| billing API key | `BILLING_SERVICE_API_KEY` | `AB0T_MESH_BILLING_API_KEY` | `AB0T_MESH_API_KEY` (shared credential, not deprecated) |
+| payment API key | `PAYMENT_SERVICE_API_KEY` | `AB0T_MESH_PAYMENT_API_KEY` | `AB0T_MESH_API_KEY` |
+| billing URL | `BILLING_SERVICE_URL` | `AB0T_MESH_BILLING_URL` | built-in default |
+| payment URL | `PAYMENT_SERVICE_URL` | `AB0T_MESH_PAYMENT_URL` | built-in default |
+
+The first set, non-empty name wins. A deprecated name logs one warning per
+process naming its canonical replacement; if a canonical and a deprecated name
+are both set to different values, the canonical one is used and one warning
+says so. Values are never logged.
+
+## Metering a running resource
+
+`ResourceMeter` (`ab0t_quota.billing`, `[billing]` extra) runs reserve →
+started → priced heartbeats → stop/refund. Three things happen without you
+wiring them (0.7.0):
+
+- **The lifecycle emitter is wired whenever billing is configured.**
+  `setup_quota(app)` builds `app.state.quota_emitter` as soon as a billing API
+  key is set — `billing_integration.cost_resource_key` is no longer required
+  (it still turns on the monthly-cost auto-record). Opt out with
+  `"billing_integration": {"lifecycle": false}`. An emitter wired this way never
+  stops your service from starting: with no durable outbox store, lifecycle
+  billing is turned OFF and the reason is logged as an error (an explicitly
+  configured `cost_resource_key` keeps the refuse-to-start rule).
+- **No SNS topic needed.** With no lifecycle topic configured, events go to
+  billing over HTTPS (`POST /billing/{org_id}/lifecycle-events`, the same API
+  key as reserve). A configured topic (`outbox.sns_topic_arn` or
+  `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN`) keeps SNS. Billing's `503` and transport
+  errors are retried with backoff and then kept pending in the durable outbox —
+  an event is never dropped silently.
+- **Funding sources per product.** A product may say which of billing's money
+  buckets can pay for it; the meter (and `BudgetChecker`) send it on every
+  reserve for that product:
+
+<!-- doc-exec: fragment (pricing section only) -->
+```json
+{ "pricing": { "products": { "gpu_job": {
+    "funding_sources": ["balance", "subscription_credit"],
+    "variants": { "a10": { "price_per_hour": 1.20, "allocation_price": 0, "default": true } } } } } }
+```
+
+  Allowed values: `balance` (paid cash), `subscription_credit`,
+  `credit_balance` (granted / promotional credit). Absent = every bucket may pay.
+  An unknown value, a duplicate or an empty list is refused at startup.
+
+`BillingServiceClient.commit_reservation()` is **deprecated**: called without
+`actual_usage` (its default) billing cannot accept it, and its `False` cannot be
+told apart from "billing down". Use `commit_reservation_result()`.
 
 ## Advanced API
 

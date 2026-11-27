@@ -22,6 +22,15 @@ import httpx
 # Module reference (not `from … import`): the class is looked up at construction time, so a
 # test seam that patches ab0t_quota.http_clients.CancellationSafeAsyncClient sees every client.
 from .. import http_clients
+# 0.7.0: client-declared billing options (funding_sources, tier default_limits), validated in ONE
+# pure module so config load (no httpx needed) and these clients share the same rules. Re-exported.
+from ..billing_options import (  # noqa: F401
+    FUNDING_SOURCES,
+    validate_default_limits,
+    validate_funding_sources,
+)
+# 0.7.0: money is exact — request bodies carry amounts as JSON strings, never floats.
+from ..money import money_text, to_money
 from .models import (
     RecordUsageRequest,
     UsageMetadata,
@@ -113,6 +122,9 @@ class ReserveResult:
     reason: Optional[str] = None
     request_id: Optional[str] = None
     raw: dict = field(default_factory=dict)
+    #: 0.7.0: the funding sources billing says the hold may draw on, when billing echoes them
+    #: (None = billing did not say — an older billing ignores a requested restriction).
+    funding_sources: Optional[tuple] = None
 
     @property
     def reserved(self) -> bool:
@@ -319,9 +331,9 @@ def _commit_request_body(
         body["started_at"] = _wire_time(started_at)
         body["stopped_at"] = _wire_time(stopped_at)
         if hourly_rate is not None:
-            body["hourly_rate"] = str(hourly_rate)
+            body["hourly_rate"] = money_text(hourly_rate, name="hourly_rate")
         if allocation_fee is not None:
-            body["allocation_fee"] = str(allocation_fee)
+            body["allocation_fee"] = money_text(allocation_fee, name="allocation_fee")
     if on_insufficient_funds is not None:
         body["on_insufficient_funds"] = on_insufficient_funds
     return body
@@ -455,13 +467,16 @@ class PaymentServiceClient:
         return CheckoutSessionResponse.model_validate(data)
 
     async def create_topup_session(
-        self, org_id: str, amount: float,
+        self, org_id: str, amount: "Decimal | str | int",
         success_url: str, cancel_url: str,
     ) -> CheckoutSessionResponse:
+        """``amount`` (USD): a Decimal, str or int (0.7.0: sent as a JSON string; a float still
+        works but is deprecated — see ``ab0t_quota.money.to_money``)."""
+        exact = to_money(amount, name="amount")
         data = await self._request("POST", f"/checkout/{org_id}/session", json={
-            "amount": amount,
+            "amount": str(exact),
             "currency": "usd",
-            "description": f"Balance top-up ${amount:.2f}",
+            "description": f"Balance top-up ${exact:.2f}",
             "mode": "payment",
             "success_url": success_url,
             "cancel_url": cancel_url,
@@ -651,9 +666,33 @@ class BillingServiceClient:
         data = await self._request("GET", f"/billing/{org_id}/transactions", params={"limit": limit, "offset": offset})
         return BillingTransactionsResponse.model_validate(data)
 
-    async def set_tier(self, org_id: str, tier_id: str, reason: str = "checkout_complete") -> TierChangeResponse:
-        data = await self._request("PUT", f"/billing/{org_id}/tier", json={"tier_id": tier_id, "reason": reason})
+    async def set_tier(self, org_id: str, tier_id: str, reason: str = "checkout_complete", *,
+                       default_limits: Optional[dict] = None) -> TierChangeResponse:
+        """Set the org's tier in billing.
+
+        ``default_limits`` (0.7.0, optional): the tier's money caps from YOUR config
+        (``tiers[].default_limits`` → ``{"daily_limit": ..., "monthly_limit": ...}``, USD, > 0;
+        ``null`` for a field clears a previous default). Omitted (the default) = the request body is
+        exactly as before and billing leaves the account's limits untouched. The library's own
+        tier changes send it automatically when your tier declares it."""
+        body: dict = {"tier_id": tier_id, "reason": reason}
+        if default_limits is not None:
+            body["default_limits"] = validate_default_limits(default_limits, where="default_limits")
+        data = await self._request("PUT", f"/billing/{org_id}/tier", json=body)
         return TierChangeResponse.model_validate(data)
+
+    async def post_lifecycle_event(self, org_id: str, event: dict) -> dict:
+        """Deliver one lifecycle event to billing over HTTPS (0.7.0) —
+        ``POST /billing/{org_id}/lifecycle-events`` with this client's API key (the same auth as
+        reserve). Returns billing's answer (``{"accepted": true, "outcome": ...}``); raises
+        ``BillingServiceError`` for any non-2xx (503 = retry) and for connect/timeout (503/504).
+
+        `LifecycleEmitter` calls this for you when no SNS topic is configured; you rarely call it
+        directly. Exactly-once is billing's: resend the SAME event (same ``event_id``) to retry."""
+        if not org_id:
+            raise ValueError("post_lifecycle_event requires an org_id")
+        data = await self._request("POST", f"/billing/{org_id}/lifecycle-events", json=event)
+        return data if isinstance(data, dict) else {}
 
     async def record_usage(self, payload: "RecordUsageRequest | dict") -> dict:
         """Record a usage event in billing. Accepts a typed RecordUsageRequest
@@ -730,7 +769,8 @@ class BillingServiceClient:
             request_id=request_id or f"sbx-{uuid4().hex[:12]}",
             resource_type=resource_type,
             reservation_id=reservation_id,
-            cost=cost, platform_fee=platform_fee,
+            cost=money_text(cost, name="cost"),
+            platform_fee=money_text(platform_fee, name="platform_fee"),
             compute_time=compute_time,
             metadata=(metadata if isinstance(metadata, dict) else {}),
         )
@@ -818,7 +858,7 @@ class BillingServiceClient:
         return await self._request("POST", f"/billing/{org_id}/settle", json=body)
 
     async def apply_promotional_credit(
-        self, org_id: str, amount: float,
+        self, org_id: str, amount: "Decimal | str | int",
         reason: str = "initial_credit",
         idempotency_key: Optional[str] = None,
     ) -> PromotionalCreditResponse:
@@ -826,9 +866,12 @@ class BillingServiceClient:
 
         Idempotent — the billing service deduplicates on idempotency_key.
         Server enforces per-request and lifetime caps.
+
+        ``amount``: a Decimal, str or int (0.7.0: sent as a JSON string; a float still works but
+        is deprecated).
         """
         data = await self._request("POST", f"/billing/{org_id}/promotional-credit", json={
-            "amount": amount,
+            "amount": money_text(amount, name="amount"),
             "reason": reason,
             "idempotency_key": idempotency_key or f"{org_id}:{reason}",
         })
@@ -857,11 +900,11 @@ class BillingServiceClient:
         )
 
     async def apply_credit_grant(
-        self, org_id: str, amount: float,
+        self, org_id: str, amount: "Decimal | str | int",
         destination: str,
         lifecycle: str,
         idempotency_key: str,
-        rollover_max: Optional[float] = None,
+        rollover_max: "Optional[Decimal | str | int]" = None,
         reason: str = "subscription_credit_grant",
         source: Optional[str] = None,
         source_tier: Optional[str] = None,
@@ -874,7 +917,8 @@ class BillingServiceClient:
 
         Args:
           org_id: target org.
-          amount: grant amount (positive).
+          amount: grant amount (positive) — a Decimal, str or int (0.7.0: sent as a JSON
+                  string; a float still works but is deprecated). Same for rollover_max.
           destination: "balance" | "credit_balance" | "subscription_credit".
           lifecycle: "persistent" | "use_it_or_lose_it" |
                      "rollover_unlimited" | "rollover_capped".
@@ -887,14 +931,14 @@ class BillingServiceClient:
         shape) on success. Raises BillingServiceError on non-2xx.
         """
         body: dict = {
-            "amount": amount,
+            "amount": money_text(amount, name="amount"),
             "destination": destination,
             "lifecycle": lifecycle,
             "idempotency_key": idempotency_key,
             "reason": reason,
         }
         if rollover_max is not None:
-            body["rollover_max"] = rollover_max
+            body["rollover_max"] = money_text(rollover_max, name="rollover_max")
         if source is not None:
             body["source"] = source
         if source_tier is not None:
@@ -910,8 +954,12 @@ class BillingServiceClient:
         tool_id: str = "default", session_id: str = "",
         operation_type: str = "api_call", metadata: Optional[dict] = None,
         request_id: Optional[str] = None,
+        *, funding_sources: Optional[list] = None,
     ) -> Optional[str]:
         """Reserve funds before provisioning. Returns reservation_id or None on 402.
+
+        `funding_sources` (0.7.0, optional): which of billing's buckets may pay for this hold —
+        see `reserve_funds_result`. Omitted = the body is exactly as before.
 
         operation_type default aligns with billing's ReservationRequest default
         ("api_call"). The client
@@ -932,6 +980,7 @@ class BillingServiceClient:
             data = await self._request("POST", f"/billing/{org_id}/reserve", json=self._reserve_body(
                 org_id, user_id, estimated_cost, tool_id=tool_id, session_id=session_id,
                 operation_type=operation_type, metadata=metadata, request_id=request_id,
+                funding_sources=funding_sources,
             ))
             return data.get("reservation_id")
         except BillingServiceError as e:
@@ -942,15 +991,19 @@ class BillingServiceClient:
     @staticmethod
     def _reserve_body(org_id: str, user_id: str, estimated_cost: Any, *, tool_id: str,
                       session_id: str, operation_type: str, metadata: Optional[dict],
-                      request_id: Optional[str]) -> dict:
+                      request_id: Optional[str], funding_sources: Optional[list] = None) -> dict:
         body = {
             "org_id": org_id, "user_id": user_id, "tool_id": tool_id,
-            "estimated_cost": str(estimated_cost),
+            "estimated_cost": money_text(estimated_cost, name="estimated_cost"),
             "session_id": session_id, "operation_type": operation_type,
             "metadata": metadata or {},
         }
         if request_id is not None:
             body["request_id"] = request_id
+        if funding_sources is not None:
+            # Validated BEFORE any network (ValueError) — a typo must never silently widen or
+            # empty what may pay.
+            body["funding_sources"] = validate_funding_sources(funding_sources)
         return body
 
     async def reserve_funds_result(
@@ -958,6 +1011,7 @@ class BillingServiceClient:
         tool_id: str = "default", session_id: str = "",
         operation_type: str = "api_call", metadata: Optional[dict] = None,
         request_id: Optional[str] = None,
+        funding_sources: Optional[list] = None,
     ) -> ReserveResult:
         """Reserve funds and say WHAT happened (0.6.10, additive) — see ReserveOutcome.
 
@@ -967,12 +1021,21 @@ class BillingServiceClient:
           * 429 is an outcome (`LIMITED`, `reason` = billing's `error` code such as
             `daily_limit_exceeded`, or `rate_limited` when billing sent only text);
           * every other failure RAISES `BillingServiceError` (fail closed).
+
+        `funding_sources` (0.7.0, optional): which of billing's money buckets may pay for this hold
+        — any of ``"balance"`` (paid cash), ``"subscription_credit"``, ``"credit_balance"``
+        (granted/promotional credit). Omitted = every bucket (the body is exactly as before).
+        Validated before any network (ValueError). `ResourceMeter` sends it for you from
+        ``pricing.products.<product>.funding_sources``. Needs a billing that supports the option;
+        when billing echoes the list it is on ``ReserveResult.funding_sources``.
         """
+        body = self._reserve_body(
+            org_id, user_id, estimated_cost, tool_id=tool_id, session_id=session_id,
+            operation_type=operation_type, metadata=metadata, request_id=request_id,
+            funding_sources=funding_sources,
+        )
         try:
-            data = await self._request("POST", f"/billing/{org_id}/reserve", json=self._reserve_body(
-                org_id, user_id, estimated_cost, tool_id=tool_id, session_id=session_id,
-                operation_type=operation_type, metadata=metadata, request_id=request_id,
-            ))
+            data = await self._request("POST", f"/billing/{org_id}/reserve", json=body)
         except BillingServiceError as e:
             if e.status_code not in (402, 429):
                 raise
@@ -997,6 +1060,7 @@ class BillingServiceClient:
         if not reservation_id:
             # A 2xx without an id is not a reservation we can commit or refund.
             raise BillingServiceError(502, "Billing reserve answered without a reservation_id")
+        echoed = data.get("funding_sources")
         return ReserveResult(
             outcome=ReserveOutcome.RESERVED,
             reservation_id=str(reservation_id),
@@ -1004,13 +1068,23 @@ class BillingServiceClient:
             expires_at=(str(data["expires_at"]) if data.get("expires_at") else None),
             available_balance=_money_or_none(data.get("available_balance")),
             request_id=request_id, raw=data,
+            funding_sources=(tuple(str(s) for s in echoed) if isinstance(echoed, list) else None),
         )
 
     async def commit_reservation(
         self, org_id: str, reservation_id: str,
         actual_usage: Optional[dict] = None,
     ) -> bool:
-        """Commit a reservation after successful provisioning."""
+        """Commit a reservation after successful provisioning.
+
+        .. deprecated:: 0.7.0
+           Use `commit_reservation_result()`. Billing validates ``actual_usage`` as a usage record,
+           so a call without ``actual_usage`` (or with ``{}``, the default) cannot succeed: billing
+           refuses it and this returns False — the same False as "no such reservation" or "billing
+           down". `commit_reservation_result()` sends the shape billing accepts (or the
+           billing-priced form: ``started_at`` / ``stopped_at`` / ``hourly_rate`` /
+           ``allocation_fee``) and says what happened. Behaviour of this method is unchanged.
+        """
         try:
             await self._request("POST", f"/billing/{org_id}/commit", json={
                 "reservation_id": reservation_id,

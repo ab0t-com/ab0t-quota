@@ -494,14 +494,16 @@ The full set you need:
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
-| `AB0T_MESH_API_KEY` | yes | — | Your mesh credential |
+| `AB0T_MESH_API_KEY` | yes, unless both scoped keys below are set | — | Your shared mesh credential (also the last fallback for the billing / payment keys) |
+| `BILLING_SERVICE_API_KEY` | no (0.7.0) | — | The billing key `authsetup connect billing` mints and prints. Beats `AB0T_MESH_BILLING_API_KEY` (deprecated) and `AB0T_MESH_API_KEY` |
+| `PAYMENT_SERVICE_API_KEY` | no (0.7.0) | — | The payment key `authsetup connect payment` prints. Beats `AB0T_MESH_PAYMENT_API_KEY` (deprecated) and `AB0T_MESH_API_KEY` |
 | `AB0T_CONSUMER_ORG_ID` | yes (paid mode) | — | Your service's mesh org UUID |
 | `QUOTA_REDIS_URL` | yes for local/byo_redis, unless `storage.redis_url` is set in the config | — | The DECLARED Redis (0.7: never harvested, never invented; bridge mode needs neither) |
 | `QUOTA_CONFIG_PATH` | no | `./quota-config.json` | Library auto-discovers |
 | `AB0T_SERVICE_NAME` | no | from config or first resource's `service` field | Identity for the catalog publish |
-| `AB0T_MESH_BILLING_URL` | no — local dev only | `https://billing.service.ab0t.com` | Override for testing against local stack |
-| `AB0T_MESH_PAYMENT_URL` | no — local dev only | `https://payment.service.ab0t.com` | Same |
-| `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN` | no — production sets via mesh defaults | — | LocalStack ARN for dev |
+| `BILLING_SERVICE_URL` | no | `https://billing.service.ab0t.com` | Override (e.g. a local stack). 0.7.0 name, printed by `authsetup connect billing`; `AB0T_MESH_BILLING_URL` is the deprecated name (still read, one warning) |
+| `PAYMENT_SERVICE_URL` | no | `https://payment.service.ab0t.com` | Same; deprecated name `AB0T_MESH_PAYMENT_URL` |
+| `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN` | no | — | Optional SNS lifecycle topic. Without one (0.7.0), lifecycle events go to billing over HTTPS with your billing key — no topic or IAM needed |
 | `AB0T_QUOTA_STRIPE_WEBHOOK_SECRET` | no (required for Stripe webhook routes) | — | HMAC-SHA256 secret from your Stripe Dashboard webhook endpoint config. When set, the library's `POST /api/webhooks/stripe` route verifies the `Stripe-Signature` header before forwarding to payment-service. Missing/forged signatures rejected with 400. **If unset, the route 503s** — Stripe Dashboard cutover MUST set this. |
 | `AB0T_AUTH_WEBHOOK_SECRET` | no (required for auth-event handlers) | — | HMAC secret. When set, lib mounts `POST /api/quotas/_webhooks/auth` and dispatches received events to handlers you register via `@on_auth_event` / `register_handler`. With `enable_paid=True`, the lib AUTO-REGISTERS a default signup-credit handler that reads `tier.credit_grant` (signup trigger) and `tier.initial_credit` (legacy shim) — so a consumer with config alone gets initial-credit grants without writing any handler code. Consumer-registered handlers coexist with the default; the lib dedups via Redis flag + billing idempotency_key. |
 | `AB0T_AUTH_ADMIN_TOKEN` | no (required for auto-subscribe) | — | Bearer token with `events.subscribe` permission on auth. When set with `AB0T_AUTH_WEBHOOK_PUBLIC_URL`, lib auto-registers the subscription with auth at startup (idempotent). |
