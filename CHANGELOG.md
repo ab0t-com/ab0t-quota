@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.7.2] — 2026-11-27 — Changing your sign-up rule no longer gives existing customers the gift again
+
+A PATCH release: no signature changed, nothing was removed, no setting changed, and the request your
+service sends to billing is byte-for-byte the same. Same contract as the Go `ab0t-quota-go` v0.3.1. A
+copy-paste notice for your team: `migrations/v0.7.1-to-v0.7.2/CLIENT_NOTICE.md`.
+
+### Fixed
+
+- **Changing your sign-up rule no longer gives existing customers the gift again.** The sign-up gift's
+  "already given" markers were derived from your rule (`credit_grant.dedup`) and, for the per-plan rules,
+  from the person's plan. After a rule change (or a plan change under a per-plan rule) the new markers
+  matched none of the old ones, so an existing customer whose sign-up was handled again (a redelivery, a
+  replay, your own sign-up flow running again) got the gift a second time. The gift is now **once per
+  person, per company, whatever the rule**: the library always checks and writes a once-per-person key
+  (`member_joined_grant:{company_org_id}:{user_id}` — the key the member-joined gift already uses, so a
+  sign-up and a join still share it), in the durable ledger and in your Redis (no expiry). Your rule can
+  still make the gift rarer (for example `per_org_global`: one gift per org); it can no longer make it
+  happen twice for one person.
+- **People gifted by an earlier release are not gifted again.** A marker written before 0.7.2 still counts:
+  the current rule's keys, and the keys a per-person rule (`per_user_per_tier`, `per_user_global`) wrote
+  for that person. The key sent to billing is still the current rule's key, so billing's own records for
+  those people keep matching.
+- The ledger checks of the sign-up gift now **fail closed**: if the ledger cannot be read,
+  `grant_initial_credit_for_user` raises (an auth-event delivery is retried) and nothing is granted. It
+  used to log a warning and continue.
+
+### Added
+
+- `auth_events.signup_gift_keys(policy, *, user_id, org_id, tier_id, company_org_id=None)` — pure: the
+  once-key, the key billing receives, and every key that means "already gifted". Shared vectors with the Go
+  library: `tests/signup_gift_key_golden_20261127.json`.
+- `auth_events.compose_signup_billing_key(policy, *, user_id, org_id, tier_id)` — the billing key per rule
+  (the shape is unchanged).
+
+### Known limits
+
+- The guard lives in your service's durable ledger and Redis. Billing still dedups on the current rule's
+  key only, so if your service has lost both (an in-memory ledger after a restart AND a flushed Redis)
+  and your rule has changed, a re-handled sign-up can still reach billing with a key it has not seen.
+  Use a durable ledger (DynamoDB or Redis) — `setup_quota` picks one when it is available.
+- A person gifted **before 0.7.2** under a per-ORG rule (`per_org_per_tier`, `per_org_global`), whose
+  company then switches to a per-person rule, is not recognised by the library: per-org markers name an
+  org, not a person, and reading them as "this person was gifted" would refuse the gift to new people of
+  a shared org. Everyone gifted from 0.7.2 on carries the once-per-person key.
+
 ## [0.7.1] — 2026-11-27 — Your price list reaches billing; a person who joins your company with an existing account can get your sign-up gift
 
 A PATCH release (house rule: additive changes are a patch; no default changed here), **additive**: no signature changed, nothing was removed, and both new behaviours are

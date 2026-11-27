@@ -688,8 +688,74 @@ def compose_member_joined_grant_key(company_org_id: str, user_id: str) -> str:
     written by the sign-up AND the member-joined handlers when the company opts in
     (``auth_events.grant_on_member_joined``): once per person per company, whichever event arrives
     first, under any tier or dedup rule. ``company_org_id`` is the event's ``data.org_id`` (the org
-    the person joined). Same key as the Go library (``authevents.MemberJoinedGrantKey``)."""
+    the person joined). Same key as the Go library (``authevents.MemberJoinedGrantKey``).
+
+    0.7.2: this is THE once-per-person-per-company key of the sign-up gift — the sign-up gift always
+    checks and writes it, opted in or not (``signup_gift_keys``). The text keeps its 0.7.1 name so
+    markers already written still count."""
     return f"member_joined_grant:{company_org_id}:{user_id}"
+
+
+def compose_signup_billing_key(policy: str, *, user_id: str, org_id: str, tier_id: str) -> str:
+    """The idempotency key a sign-up gift sends to billing under ``policy`` (the shape is unchanged
+    since 0.5.2, so billing's existing records keep matching). Same as the Go library's
+    ``authevents.BillingIdempotencyKey``."""
+    if policy == "per_org_per_tier":
+        return f"org:{org_id}:initial_credit:{tier_id}"
+    if policy == "per_user_global":
+        return f"user:{user_id}:initial_credit"
+    if policy == "per_org_global":
+        return f"org:{org_id}:initial_credit"
+    return f"user:{user_id}:initial_credit:{tier_id}"  # per_user_per_tier, and the safe fallback
+
+
+def signup_gift_keys(
+    policy: str,
+    *,
+    user_id: str,
+    org_id: str,
+    tier_id: str,
+    company_org_id: Optional[str] = None,
+) -> dict:
+    """0.7.2 — the sign-up gift is once per person per company, whatever the company's rule says.
+
+    Before 0.7.2 the gift's "already given" markers were derived from the rule
+    (``credit_grant.dedup``) alone, so a company that changed its rule (or a person whose plan
+    changed under a per-plan rule) got keys that matched none of the old markers, and an existing
+    customer whose sign-up was handled again got the gift a second time.
+
+    Pure (no I/O). ``org_id`` is the org the gift lands on; ``company_org_id`` is the company the
+    person signed up to or joined (the event's ``data.org_id``; default: ``org_id``). Returns::
+
+        {"once_key":                member_joined_grant:{company}:{user} (the key the member-joined
+                                    gift already uses, so both events still share it),
+         "billing_idempotency_key": what billing receives: the CURRENT rule's key, unchanged, so
+                                    billing's records for people gifted by an earlier release still
+                                    match it,
+         "already_gifted_keys":     a marker under ANY of these means "already gifted": the once-key,
+                                    the current rule's flag and billing keys, and the keys a
+                                    per-person rule wrote for this person (this plan, or any plan)}
+
+    Keys an earlier release wrote under a per-ORG rule are honoured only while that rule is in
+    force: they name an org, not a person, and reading them as "this person was gifted" would deny
+    the gift to new people in a shared org. Same vectors as the Go library
+    (``authevents.SignupGiftOnceKeys``): tests/signup_gift_key_golden_20261127.json."""
+    company = company_org_id or org_id
+    once = compose_member_joined_grant_key(company, user_id)
+    billing = compose_signup_billing_key(policy, user_id=user_id, org_id=org_id, tier_id=tier_id)
+    candidates = [
+        once,
+        compose_credit_dedup_key(policy, user_id=user_id, org_id=org_id, tier_id=tier_id),
+        billing,
+    ]
+    for per_person in ("per_user_per_tier", "per_user_global"):
+        candidates.append(compose_credit_dedup_key(per_person, user_id=user_id, org_id=org_id, tier_id=tier_id))
+        candidates.append(compose_signup_billing_key(per_person, user_id=user_id, org_id=org_id, tier_id=tier_id))
+    keys: list = []
+    for k in candidates:
+        if k not in keys:
+            keys.append(k)
+    return {"once_key": once, "billing_idempotency_key": billing, "already_gifted_keys": keys}
 
 
 def event_billing_org(data: dict) -> Optional[str]:
@@ -765,6 +831,14 @@ async def grant_initial_credit_for_user(
     person gets a company's gift once, whichever event (sign-up or join) arrives first. Omitted =
     exactly the 0.7.0 behaviour.
 
+    0.7.2 — once per person per company, whatever the rule (``signup_gift_keys``): the once-key is
+    now ALWAYS checked and written — ``once_key`` when given (the default handlers pass the company
+    the event names), else ``compose_member_joined_grant_key(org_id, user_id)``. Changing
+    ``credit_grant.dedup``, or the person's plan, no longer gives an existing customer the gift
+    again, and a marker an earlier release wrote for this gift still counts. The ledger checks fail
+    CLOSED: an unreadable ledger raises (the delivery is retried) and nothing is granted. The billing
+    request is unchanged.
+
     Resolution order (per ticket 20260516_paid_plan_balance_model_gap, D5):
       1. If `tier_registry` is provided AND the tier has a `credit_grant`
          with trigger=signup configured, use THAT (the new schema).
@@ -824,26 +898,27 @@ async def grant_initial_credit_for_user(
     if tier_grant is not None:
         dedup_policy = getattr(tier_grant, "dedup", "per_user_per_tier")
     flag_key = compose_credit_dedup_key(dedup_policy, user_id=user_id, org_id=org_id, tier_id=tier_id)
+    # 0.7.2 — once per person per company, whatever the rule. A marker under ANY of these keys means
+    # "already gifted": the person's once-key plus every key an earlier release wrote for this gift
+    # (signup_gift_keys). The rule-derived keys alone changed with the rule and re-gifted.
+    gift_keys = signup_gift_keys(dedup_policy, user_id=user_id, org_id=org_id, tier_id=tier_id)
+    if once_key is None:
+        once_key = gift_keys["once_key"]
+    already_gifted_keys = [once_key] + [k for k in gift_keys["already_gifted_keys"][1:] if k != once_key]
     try:
-        if await redis.get(flag_key):
-            return
+        for key in already_gifted_keys:
+            if await redis.get(key):
+                return
     except Exception:
-        pass  # rely on billing's own idempotency if redis check fails
+        pass  # a fast path only: the durable ledger below decides
 
     # BACKWARD-COMPAT (v0.5.1 and earlier): billing's idempotency_key was
     # always `user:{user_id}:initial_credit:{tier_id}`. Keep that shape for
     # the default policy so in-flight grants stay aligned with billing's
     # idempotency records. Only diverge when a non-default policy is set.
-    if dedup_policy == "per_user_per_tier":
-        idempotency_key = f"user:{user_id}:initial_credit:{tier_id}"
-    elif dedup_policy == "per_org_per_tier":
-        idempotency_key = f"org:{org_id}:initial_credit:{tier_id}"
-    elif dedup_policy == "per_user_global":
-        idempotency_key = f"user:{user_id}:initial_credit"
-    elif dedup_policy == "per_org_global":
-        idempotency_key = f"org:{org_id}:initial_credit"
-    else:
-        idempotency_key = f"user:{user_id}:initial_credit:{tier_id}"  # safe fallback
+    # 0.7.2: still the CURRENT rule's key (compose_signup_billing_key) — billing's records for people
+    # gifted by an earlier release carry it, so sending a new key would let billing credit them again.
+    idempotency_key = gift_keys["billing_idempotency_key"]
 
     # Durable dedup via the @idempotent ledger (D-13 / R2). The Redis flag above
     # is a fast path only; it is volatile (flush / TTL / failover). The ledger's
@@ -861,23 +936,13 @@ async def grant_initial_credit_for_user(
                 return
         except Exception as e:
             logger.warning("credit grant source-event dedup check failed user=%s err=%s", user_id, e)
-    if once_key is not None:
-        # 0.7.1: fail CLOSED — an unreadable ledger raises (the delivery is retried) rather than
-        # risk a second gift for the same person and company; nothing has been granted yet.
-        if await store.already_done(dedup_key=once_key):
+    # 0.7.1 / 0.7.2: fail CLOSED — an unreadable ledger raises (the delivery is retried) rather than
+    # risk a second gift for the same person and company; nothing has been granted yet.
+    for key in already_gifted_keys:
+        if await store.already_done(dedup_key=key):
             logger.info("credit grant: %s already got this company's sign-up gift (key %s) — not "
-                        "granting again", user_id, once_key)
+                        "granting again", user_id, key)
             return
-    try:
-        if await store.already_done(dedup_key=idempotency_key):
-            logger.info("credit grant already recorded (durable ledger) user=%s org=%s key=%s",
-                        user_id, org_id, idempotency_key)
-            return
-    except Exception as e:
-        # A ledger read error must not fail OPEN into a double grant silently;
-        # log and fall through — billing's own idempotency + the Redis flag are
-        # the remaining backstops.
-        logger.warning("credit grant durable dedup check failed user=%s err=%s", user_id, e)
 
     # Choose the billing-service endpoint based on destination. The legacy
     # `/promotional-credit` endpoint always writes to credit_balance; the
@@ -927,6 +992,10 @@ async def grant_initial_credit_for_user(
                         await redis.set(flag_key, "1", ex=86400 * 30)
                 except Exception:
                     pass
+                try:
+                    await redis.set(once_key, "1")  # 0.7.2: once per person per company — no expiry
+                except Exception:
+                    pass
                 # Durable, no-TTL record in the ledger (D-13 / R2) so a later
                 # redelivery is deduped even after the Redis flag is gone.
                 try:
@@ -947,7 +1016,7 @@ async def grant_initial_credit_for_user(
                         )
                     except Exception as e:
                         logger.warning("credit grant source-event mark failed user=%s err=%s", user_id, e)
-                if once_key is not None:  # 0.7.1: once per person per company
+                if once_key is not None:  # once per person per company (0.7.1; always set since 0.7.2)
                     try:
                         await store.mark_done(
                             dedup_key=once_key,
@@ -1064,6 +1133,10 @@ def _build_default_credit_grant_handler(
         that once-key, so the two events never give one person two gifts. False = the 0.7.0
         sign-up handler exactly.
 
+    0.7.2: the SIGN-UP handler always checks and writes the once-key for the company the event names
+    (``data.org_id``), opted in or not — the gift is once per person per company whatever the rule
+    or plan. ``member_joined_enabled`` is still accepted; it no longer changes this handler.
+
     When `tier_registry` is provided, the underlying call honors
     `TierConfig.credit_grant` (new schema, can route to any destination
     bucket). Without it, falls back to the legacy `initial_credits` dict
@@ -1102,7 +1175,8 @@ def _build_default_credit_grant_handler(
                 )
             else:
                 org_id = event_org_id
-            once_key = compose_member_joined_grant_key(event_org_id, user_id) if member_joined_enabled else None
+            # 0.7.2: always — once per person per company (the company = the org the event names).
+            once_key = compose_member_joined_grant_key(event_org_id, user_id)
 
         await grant_initial_credit_for_user(
             user_id, org_id,

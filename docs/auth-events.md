@@ -588,6 +588,15 @@ The default signup-credit handler honors `credit_grant.dedup` automatically:
 }
 ```
 
+**Once per person, per company — whatever the rule (0.7.2).** `dedup` can only make the sign-up gift
+*rarer* (for example `per_org_global`: one gift per org). It never gives the same person a second
+sign-up gift from your company: changing `dedup`, or a person changing plan, does not re-gift anyone
+already gifted. The library keeps a once-per-person key (`member_joined_grant:{company_org_id}:{user_id}`,
+the same key the member-joined gift uses — `signup_gift_keys` returns every key it checks), and a marker
+written by an earlier release for the same person still counts. The key sent to billing is unchanged
+(the current rule's key). An unreadable ledger stops the grant (the delivery is retried); it never
+grants twice.
+
 ### Storage — auto-selected at startup
 
 | Backend | When picked | Retention |

@@ -140,15 +140,16 @@ def test_redelivery_and_a_rejoin_on_another_tier_give_nothing_more(monkeypatch):
 
 
 def test_CONTROL_without_the_once_key_a_rejoin_on_another_tier_would_grant_again(monkeypatch):
-    """The 0.7.0 sign-up handler (option off) keys on the tier: the same scenario grants twice —
-    which is why the member-joined path carries the once-per-person key."""
+    """The 0.7.0 sign-up handler (option off) keyed on the tier: the same scenario granted twice.
+    0.7.2: the sign-up handler always carries the once-per-person key (opted in or not), so it gives
+    ONE gift — see tests/test_signup_gift_once_per_person_20261127.py."""
     billing, ledger = Billing(monkeypatch), InMemoryLedgerStore()
     tiers = Tiers("free")
     signup, _ = _handlers(ledger, tiers, enabled=False)
     run(signup(_registered("evt_a", workspace="org_ws_maya_brightline")))
     tiers.tier = "pro"
     run(signup(_registered("evt_b", workspace="org_ws_maya_brightline")))
-    assert len(billing.posts) == 2
+    assert len(billing.posts) == 1
 
 
 def test_a_sign_up_then_a_join_of_the_same_person_give_one_gift(monkeypatch):
@@ -199,8 +200,9 @@ def test_option_off_keeps_the_0_7_0_sign_up_handler(monkeypatch):
     signup, _ = _handlers(ledger, enabled=False)
     run(signup(_registered("evt_reg")))
     assert billing.orgs() == ["org_brightline_customers"]
-    assert not run(ledger.already_done(dedup_key=ae.compose_member_joined_grant_key("org_brightline_customers", "u_maya"))), \
-        "option off: no new ledger row"
+    # 0.7.2: the sign-up gift always writes the once-per-person key (opted in or not).
+    assert run(ledger.already_done(dedup_key=ae.compose_member_joined_grant_key("org_brightline_customers", "u_maya"))), \
+        "0.7.2: the once-per-person row is written with the option off too"
 
 
 def test_CONTROL_option_on_the_sign_up_handler_writes_the_once_key(monkeypatch):

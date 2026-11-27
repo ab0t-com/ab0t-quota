@@ -39,7 +39,7 @@ from .activations import (
 from .reconcile import LibraryReconciler, ReconcileConfig
 from .alerts import DriftAlertManager
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 __all__ = [
     # Engine & middleware

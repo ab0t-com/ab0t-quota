@@ -85,20 +85,25 @@ async def test_control_a_new_event_follows_the_new_rule(monkeypatch, redis):
     billing = _Billing(monkeypatch)
     store = InMemoryLedgerStore()
     await _grant(store, redis, "per_user_per_tier", event_id="evt-1")
+    # 0.7.2 (once per person per company, whatever the rule): a new event for the SAME person gives
+    # nothing more; a new event for a new person follows the new rule.
     await _grant(store, redis, "per_org_global", event_id="evt-2")          # a different (new) event
+    assert len(billing.bodies) == 1
+    await _grant(store, redis, "per_org_global", event_id="evt-3", user="u-2")
     assert len(billing.bodies) == 2
     assert billing.bodies[1]["idempotency_key"] == "org:org-1:initial_credit"
 
 
 @pytest.mark.asyncio
 async def test_control_without_the_source_event_the_old_behaviour_holds(monkeypatch, redis):
-    """No source_event_id → keyed on the rule only (a rule change re-grants — the pre-0.7.0 gap stays
-    visible when the caller does not pass the event); the request body is unchanged."""
+    """No source_event_id → before 0.7.2 keyed on the rule only (a rule change re-granted). Since 0.7.2
+    the gift is once per person per company whatever the rule, with or without the event: no second
+    gift; the request body is unchanged."""
     billing = _Billing(monkeypatch)
     store = InMemoryLedgerStore()
     await _grant(store, redis, "per_user_per_tier")
     await _grant(store, redis, "per_org_global")
-    assert len(billing.bodies) == 2
+    assert len(billing.bodies) == 1
 
 
 @pytest.mark.asyncio

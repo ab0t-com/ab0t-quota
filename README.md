@@ -52,7 +52,7 @@ ab0t-quota[dynamo] @ git+https://github.com/ab0t-com/ab0t-quota.git     # aiobot
 ab0t-quota[all] @ git+https://github.com/ab0t-com/ab0t-quota.git        # everything
 
 # Pin to a release tag (use the latest tag from the repo's Releases page)
-ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.1
+ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.2
 
 # Local development
 pip install -e ".[dev]"
