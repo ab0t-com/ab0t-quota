@@ -52,7 +52,7 @@ ab0t-quota[dynamo] @ git+https://github.com/ab0t-com/ab0t-quota.git     # aiobot
 ab0t-quota[all] @ git+https://github.com/ab0t-com/ab0t-quota.git        # everything
 
 # Pin to a release tag (use the latest tag from the repo's Releases page)
-ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.0
+ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.1
 
 # Local development
 pip install -e ".[dev]"
@@ -118,6 +118,12 @@ registration patterns, available event types, reusable primitives
 (`PinStore`, `resolve_billing_org`, `grant_initial_credit_for_user`),
 6 handler cookbook recipes, lifecycle, configuration reference,
 operator workflows, and testing.
+
+**Sign-up gift for people who join with an existing account (0.7.1, opt-in).**
+`auth.user.registered` is sent only for a new account. With
+`"auth_events": {"grant_on_member_joined": true}` the library also gives your
+tier's sign-up grant on auth's `org.member.added`, once per person per company,
+on the person's own workspace when the event names it (`data.workspace_org_id`).
 
 Then in a route:
 
@@ -465,6 +471,13 @@ wiring them (0.7.0):
   `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN`) keeps SNS. Billing's `503` and transport
   errors are retried with backoff and then kept pending in the durable outbox —
   an event is never dropped silently.
+- **Your price list reaches billing (0.7.1).** At startup the library sends the
+  prices you declared in `pricing.products` to billing once
+  (`PUT /billing/price-list/{service_name}`, your billing key), in the
+  background, so billing can check every usage event's rate against them.
+  Billing down is retried with capped backoff; startup never waits. The
+  outcome is `price_list` in `/quota/capabilities`. Opt out with
+  `"billing_integration": {"price_list": false}`.
 - **Funding sources per product.** A product may say which of billing's money
   buckets can pay for it; the meter (and `BudgetChecker`) send it on every
   reserve for that product:

@@ -149,6 +149,26 @@ def validate_config(config: Mapping[str, Any]) -> None:
                             if e.kind in ("precision", "range"):
                                 problems.append(str(e))
 
+    # 0.7.1 — two new switches, checked strictly (they are new, so no existing config breaks):
+    # a typo must never silently leave a company's gift rule or its price publishing on/off.
+    auth_events = config.get("auth_events")
+    if auth_events is not None:
+        if not isinstance(auth_events, Mapping):
+            problems.append("auth_events: must be an object")
+        else:
+            for key, value in auth_events.items():
+                if _is_comment(key):
+                    continue
+                if key != "grant_on_member_joined":
+                    problems.append(f"auth_events.{key}: unknown key (a typo here would silently change "
+                                    f"who gets a sign-up gift). Allowed: grant_on_member_joined")
+                elif not isinstance(value, bool):
+                    problems.append(f"auth_events.grant_on_member_joined: expected true/false, "
+                                    f"got {type(value).__name__}")
+    bi = config.get("billing_integration")
+    if isinstance(bi, Mapping) and "price_list" in bi and not isinstance(bi["price_list"], bool):
+        problems.append(f"billing_integration.price_list: expected true/false, got {type(bi['price_list']).__name__}")
+
     # `resources` stays permissive on shape (ResourceDef validates the rest at
     # load), but the customer-facing copy fields are checked here: a mistyped
     # `action_hints` would silently cost every 429 its remediation sentence,
@@ -178,6 +198,41 @@ def validate_config(config: Mapping[str, Any]) -> None:
                    + "\n               - ".join(problems),
             docs_anchor="config",
         )
+
+
+# 0.7.1 — two keys whose default the Go library used to differ on: since ab0t-quota-go v0.3.0 both
+# libraries default them to TRUE (this library always did; its behaviour is unchanged). Both libraries
+# print EXACTLY these texts when a config omits the key (shared vectors
+# tests/config_default_warnings_golden_*.json), so a team running both sees one message.
+ENFORCEMENT_ENABLED_UNSET_WARNING = (
+    'enforcement.enabled is not set: the default is now true (limits enforced); it was false (EVERY '
+    'request allowed) in the Go library before v0.3.0 — set it explicitly to keep the old Go behaviour '
+    '("enforcement": {"enabled": false}) or to silence this warning ("enforcement": {"enabled": true})')
+
+
+def reset_on_downgrade_unset_warning(tier_id: str) -> str:
+    return (f'tier "{tier_id}": credit_grant.reset_on_downgrade is not set: the default is now true (the '
+            "grant's balance is reset when the org moves to a lower tier); it was false in the Go library "
+            'before v0.3.0 — set it explicitly to keep the old Go behaviour ("reset_on_downgrade": false) '
+            "or to silence this warning")
+
+
+def default_divergence_warnings(config: Mapping[str, Any]) -> list:
+    """0.7.1 — warnings for the keys whose default the Go library changed in v0.3.0 (to this library's
+    true): ``enforcement.enabled`` and each tier's ``credit_grant.reset_on_downgrade``, when absent.
+    Pure; changes nothing. ``setup_quota`` logs each at WARNING."""
+    out: list = []
+    enforcement = config.get("enforcement") if isinstance(config, Mapping) else None
+    if not (isinstance(enforcement, Mapping) and "enabled" in enforcement):
+        out.append(ENFORCEMENT_ENABLED_UNSET_WARNING)
+    tiers = config.get("tiers") if isinstance(config, Mapping) else None
+    for tier in tiers if isinstance(tiers, list) else []:
+        if not isinstance(tier, Mapping):
+            continue
+        grant = tier.get("credit_grant")
+        if isinstance(grant, Mapping) and "reset_on_downgrade" not in grant:
+            out.append(reset_on_downgrade_unset_warning(str(tier.get("tier_id", ""))))
+    return out
 
 
 def generate_schema() -> dict:

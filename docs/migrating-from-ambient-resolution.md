@@ -52,7 +52,7 @@ rather than silently using a co-deployed service's secret.
   upgrading.
 * **`storage.redis_key_prefix`**: custom values are now a config error (they
   were announced disallowed in 0.6.x and silently ignored by Python).
-* **Legacy names on a transition window** (retire 0.8.0, warn every boot):
+* **Legacy names on a transition window** (retire 0.7.1, warn every boot):
   `SNS_LIFECYCLE_TOPIC_ARN` → `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN`;
   `DYNAMODB_ENDPOINT` → `QUOTA_DYNAMODB_ENDPOINT`.
 * **Bridge mode** hard-requires `AB0T_MESH_API_KEY` + `service_name`

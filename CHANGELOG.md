@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.7.1] — 2026-11-27 — Your price list reaches billing; a person who joins your company with an existing account can get your sign-up gift
+
+A PATCH release (house rule: additive changes are a patch; no default changed here), **additive**: no signature changed, nothing was removed, and both new behaviours are
+safe for an existing service. Same contract as the Go `ab0t-quota-go` v0.3.0. A copy-paste notice
+for your team: `migrations/v0.7.0-to-v0.7.1/CLIENT_NOTICE.md`.
+
+### Upgrading from 0.7.0
+
+| What | 0.7.0 | 0.7.1 | Who must act |
+|---|---|---|---|
+| Your price list | `pricing.products` was used only by `ResourceMeter` in your own process; billing priced each usage event by the rate the event carried and could not check it | at startup the library **sends your declared prices to billing once** (`PUT /billing/price-list/{service_name}`, your billing key), in the background — startup never waits; a billing outage is retried with capped backoff; a billing without the route answers 404 and is not retried | nobody. To keep your prices out of billing: `"billing_integration": {"price_list": false}` |
+| Sign-up gift when someone **joins** your company with an account they already have | no gift (auth sends `auth.user.registered` only for a NEW account) | **opt in** with `"auth_events": {"grant_on_member_joined": true}`: auth's `org.member.added` also triggers your tier's sign-up grant, **once per person per company** (whichever of the two events arrives first) | only companies that want it; subscribe your webhook to `org.member.added` too |
+| Where a sign-up gift lands | the org named in the event (`data.org_id`) | the person's **own workspace** when the event names it (`data.workspace_org_id`), else `data.org_id` as before | nobody — until the auth service sends the new field nothing changes |
+
+### Added
+
+- **`ab0t_quota.price_list`** — `build_price_list`, `canonical_products`, `price_list_version`,
+  `publish_price_list`, `run_price_list_publisher`, `classify_status`. The body: `{"schema":
+  "ab0t.price_list.v1", "service_name", "version", "products", "published_by"}`; money as canonical
+  JSON strings (`format_money`); `version` = `"sha256:" +` the hash of the canonical products JSON
+  (keys sorted, no whitespace), so the same prices always give the same version, from either
+  library. Prices that break the meter's rules (missing, more than 6 decimal places, a zero hourly
+  rate, an unknown funding bucket) are never published (logged). Outcome in the capability snapshot:
+  `price_list` (`published(<version>)` / `retrying(attempt N)` / `unsupported(404: …)` /
+  `refused(<status>)` / `off(…)`), plus `price_list_publish_attempts` / `price_list_publish_failures`.
+- **Member-joined sign-up gift** — `auth_events.EVENT_MEMBER_JOINED` (`"org.member.added"`),
+  `plan_member_joined_grant(event, enabled=…)` (pure; what the handler will do),
+  `compose_member_joined_grant_key(company_org_id, user_id)`, `event_billing_org(data)`,
+  `member_joined_grants_enabled(config)`. `setup_quota` registers the handler only when you opt in;
+  the sign-up handler then shares its once-per-person key. The once-only check **fails closed**: an
+  unreadable ledger raises (the delivery is retried), never a second gift.
+- **`ResourceMeter` adds `metadata.service`** (the billing client's `service_name`) next to `product` /
+  `variant` on the reserve and on every lifecycle event, so billing can find the price list the event
+  belongs to (the SNS path carries no service header). Not added for the `"default"` tool id. A
+  billing that does not check prices ignores the key.
+- Price-list rules billing also enforces, checked before publishing: no `#` in a product or variant
+  id, at most 500 variants. Billing recomputes `version` from `products` and refuses a mismatch.
+- `grant_initial_credit_for_user(..., once_key=None)` — one more durable "already done" key.
+- `_build_default_credit_grant_handler(..., trigger=…, member_joined_enabled=False)`.
+- Config checks: `auth_events` may hold only `grant_on_member_joined` (a boolean); a non-boolean
+  `billing_integration.price_list` is refused at load (QUOTA-CFG-006).
+
+### Changed
+
+- The sign-up gift lands on `data.workspace_org_id` when the event carries it (above). Without the
+  field the handler behaves exactly as in 0.7.0.
+- **A startup warning for two keys the Go library used to default differently** — no behaviour change
+  in this library: when `enforcement.enabled` or a tier's `credit_grant.reset_on_downgrade` is omitted,
+  this library uses `true` (as always) and `setup_quota` logs one WARNING per omitted key, with the same
+  text the Go library prints (`config_schema.default_divergence_warnings`). Since `ab0t-quota-go` v0.3.0
+  the Go library defaults both to `true` too (it used `false`). Set both keys explicitly to silence the
+  warning.
+
+### Shared vectors (Python ↔ Go)
+
+- `tests/price_list_golden_20261127.json` (canonical bytes, versions, invalid prices, HTTP outcomes),
+  `tests/member_joined_golden_20261127.json` (the plan for each event) and
+  `tests/config_default_warnings_golden_20261127.json` (the two default warnings and the values both
+  libraries run with) are byte-identical in both repositories and read by both test suites.
+
 ## [0.7.0] — 2026-11-27 — No built-in tiers; one env-name family; lifecycle events over HTTPS, wired automatically; money is never a float
 
 A MINOR release: one default changed (the retired `DEFAULT_TIERS`) and three behaviours changed for

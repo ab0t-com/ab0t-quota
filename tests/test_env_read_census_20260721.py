@@ -64,7 +64,7 @@ ALLOWLIST = {
 }
 
 # The resolver's documented-TRANSITION tier (read via _env_lookup, invisible to
-# the literal-arg census below) — our OWN legacy names, warned on use, retiring 0.8.0.
+# the literal-arg census below) — our OWN legacy names, warned on use, retiring 0.7.1.
 TRANSITION_NAMES = {"DYNAMODB_ENDPOINT", "SNS_LIFECYCLE_TOPIC_ARN"}
 
 

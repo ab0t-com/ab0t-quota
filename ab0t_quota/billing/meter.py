@@ -482,6 +482,11 @@ class ResourceMeter:
             meta = {"product": product}
             if variant:
                 meta["variant"] = variant
+            # 0.7.1: billing checks the event's rate against the price list THIS service published,
+            # keyed (metadata.service, product, variant) — the SNS lifecycle path carries no service
+            # header. Same key as the Go meter. Omitted for the "default" tool id.
+            if self._tool_id and self._tool_id != "default":
+                meta["service"] = self._tool_id
             return rate, fee, meta
         if hourly_rate is None:
             raise MeterConfigError("a price is required: product= (declared in pricing.products) or hourly_rate=")

@@ -163,7 +163,7 @@ def resolve_dependency(
     """Resolve one dependency per the §2.2 precedence. Raises QuotaConfigError;
     performs no I/O. `deprecated_env` is the documented-transition tier
     (DISCUSSION.md §5): the library's OWN legacy names, honoured with a loud
-    deprecation warning until 0.8.0 — never a foreign generic harvest."""
+    deprecation warning until 0.7.1 — never a foreign generic harvest."""
 
     def _validated(value):
         if validator is not None and value is not None:
@@ -200,7 +200,7 @@ def resolve_dependency(
     if dep_name:
         logger.warning(
             "DEPRECATED source %s used for %s (our own legacy name) — move to %s "
-            "before 0.8.0", dep_name, name, env[0] if env else config_key)
+            "before 0.7.1", dep_name, name, env[0] if env else config_key)
         return Resolved(name, config_key, _validated(dep_value), Provenance.ENV,
                         f"env:{dep_name} (DEPRECATED)", secret)
 
@@ -384,7 +384,7 @@ def check_deprecated_generic_env(config: Optional[Mapping[str, Any]] = None) -> 
     generic var set while its namespaced replacement is undeclared. ERROR for
     removed names (AB0T_QUOTA_SUPPRESS_DEPRECATION_ERRORS=true downgrades to
     WARNING); DEPRECATED warning for transition-tier names. Presence only —
-    values are never read. Retires with the migration window (0.8.0), like D-9."""
+    values are never read. Retires with the migration window (0.7.1), like D-9."""
     suppress = os.environ.get(
         "AB0T_QUOTA_SUPPRESS_DEPRECATION_ERRORS", "").strip().lower() in ("1", "true", "yes", "on")
     # Membership tests are written as LITERALS so the Gate-C census attributes
@@ -450,7 +450,7 @@ def check_deprecated_generic_env(config: Optional[Mapping[str, Any]] = None) -> 
             and _walk(config, "outbox.sns_topic_arn")[0] != "declared":
         logger.warning("DEPRECATED legacy SNS_LIFECYCLE_TOPIC_ARN is set; it still "
                        "resolves for this documented transition window but retires "
-                       "in 0.8.0 — rename it to AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN. (D-10)")
+                       "in 0.7.1 — rename it to AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN. (D-10)")
 
 
 def offline_mode(config: Optional[Mapping[str, Any]] = None) -> bool:

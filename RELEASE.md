@@ -2,6 +2,15 @@
 
 This is a public library — customers drop it into their services to get billing/quota/payments. Releases go through `scripts/push.sh` which gates on gitleaks, live-secret patterns, pytest, version consistency, internal-only phrases, and customer-name leakage.
 
+## Which number to bump
+
+| Bump | When |
+|---|---|
+| **patch** (`0.7.0` → `0.7.1`) | the default: bug fixes and **additive** features (new options, new functions, new config keys) with every existing default unchanged. When in doubt, PATCH. |
+| **minor** (`0.7.0` → `0.8.0`) | only a breaking change (something a caller depends on changes or goes away) or a **changed default** (an unchanged config behaves differently). Ship a migration kit. |
+
+Releases are cut once, after all the current work is in and verified — not in between.
+
 ## TL;DR
 
 ```bash
@@ -49,8 +58,9 @@ A failure exits non-zero with the offending file/line — fix and re-run.
 ## After the push lands
 
 1. Check the tag landed: `https://github.com/ab0t-com/ab0t-quota/releases/tag/vX.Y.Z`
-2. Bump consumer `requirements.txt` pins from the previous `@vA.B.C` to `@vX.Y.Z` (or leave `@main` if the consumer wants to ride latest).
+2. Bump consumer `requirements.txt` pins from the previous `@vA.B.C` to `@vX.Y.Z`. Do not leave a consumer on `@main`: a floating ref picks up the next breaking release untested.
 3. If breaking: post in `#mesh-platform` and tag the change with `BREAKING:` in the commit summary.
+4. Last step, every release: regenerate the SDK catalog (`gen_sdk_catalog.py`), run the library pin check (`check_library_pins.py`), and bump every consumer it lists (service pins, docs, skills, website install lines) until it passes.
 
 ## Recovery from a half-pushed state
 

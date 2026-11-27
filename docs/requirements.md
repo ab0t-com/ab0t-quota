@@ -180,7 +180,7 @@ every startup reach-out (dev/CI).
   the durability machine-check; state store → persistence off) — except a
   paid service with no durable outbox, which refuses (D-34).
 
-## 6. Deprecated generic names (migration window, retires 0.8.0)
+## 6. Deprecated generic names (migration window, retires 0.7.1)
 
 The library never reads generic `REDIS_URL`, `REDIS_PASSWORD`,
 `STRIPE_WEBHOOK_SECRET`, or `AUTH_SERVICE_URL`. If one is set while its

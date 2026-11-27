@@ -278,6 +278,11 @@ def setup_quota(
 
     if not enforcement.get("enabled", True):
         logger.warning("quota enforcement disabled in config")
+    # 0.7.1: a key whose default differs between the Python and Go libraries is named at startup
+    # (the same text the Go library prints). Behaviour is unchanged: Python keeps true for both.
+    from .config_schema import default_divergence_warnings
+    for _msg in default_divergence_warnings(config):
+        logger.warning("%s", _msg)
 
     # D-10: loud startup call-out for deprecated generic env names left behind
     # by the 0.7 harvest removal (presence-only; runs for every mode).
@@ -785,6 +790,13 @@ def setup_quota(
                     )
                 )
 
+        # 0.7.1 — publish this service's price list (pricing.products) to billing, in the
+        # BACKGROUND: startup never waits for billing; a billing outage is retried with
+        # capped backoff (price_list.py). Billing uses it to check each usage event's rate.
+        price_list_task = _start_price_list_publish(
+            config, service_name, caps, enable_paid=enable_paid, offline=offline,
+        )
+
         # Fire on_ready callback so the consumer's wiring code can stash a
         # reference to the engine (useful when their helper functions don't
         # have request access to read app.state.quota at call time).
@@ -896,6 +908,14 @@ def setup_quota(
                     # CancelledError is a BaseException on 3.8+ — a bare
                     # `except Exception` would let it escape the lifespan
                     # teardown and fail the app shutdown.
+                    pass
+                except Exception:
+                    pass
+            if price_list_task is not None:  # 0.7.1 — the background price-list publisher
+                price_list_task.cancel()
+                try:
+                    await price_list_task
+                except asyncio.CancelledError:
                     pass
                 except Exception:
                     pass
@@ -1138,6 +1158,11 @@ async def _publish_tier_catalog(
     #
     #   Regression test: tests/test_tier_catalog_publish.py
     #     ::TestCatalogOmitsBillingPolicy
+    #
+    #   2026-11-27 (0.7.1, owner ruling): this lock covers the TIER catalog's billing
+    #   policy only. USAGE prices (`pricing.products`) are published separately, by
+    #   price_list.py (PUT /billing/price-list/{service}), so billing can check each usage
+    #   event's rate. This payload still omits every field listed above.
     payload: dict = {
         "tiers": [
             {
@@ -1281,6 +1306,46 @@ def _resolve_service_name(config: dict, registry: ResourceRegistry) -> Optional[
     if resources:
         return resources[0].service
     return None
+
+
+def _start_price_list_publish(config: dict, service_name: Optional[str], caps: dict, *,
+                              enable_paid: bool, offline: bool) -> Optional["asyncio.Task"]:
+    """0.7.1 — start the background price-list publisher (price_list.py) or record why not.
+
+    Runs when: paid mode, not offline, a service name, a billing key, `pricing.products` declared,
+    and `billing_integration.price_list` is not false. Never raises and never waits: the task does
+    the HTTP; a price list that breaks the price rules is logged and not published."""
+    from . import price_list as _pl
+    from . import __version__ as _lib_version
+    products = _pl.declared_products(config)
+    if products is None:
+        caps["price_list"] = "off(no pricing.products declared)"
+        return None
+    if not _pl.price_list_enabled(config):
+        caps["price_list"] = "off(config billing_integration.price_list=false)"
+        return None
+    if not enable_paid or offline:
+        caps["price_list"] = "off(offline)" if offline else "off(paid mode disabled)"
+        return None
+    if not service_name:
+        caps["price_list"] = "off(no service name: set service_name or AB0T_SERVICE_NAME)"
+        logger.warning("price list not published: no service name (set service_name in quota-config.json)")
+        return None
+    from .mesh_env import service_api_key
+    api_key = service_api_key("billing")
+    if not api_key:
+        caps["price_list"] = "off(no billing key)"
+        return None
+    try:
+        body = _pl.build_price_list(service_name, products, published_by=f"ab0t-quota/{_lib_version}")
+    except _pl.PriceListError as e:
+        caps["price_list"] = "not_published(invalid pricing — see the log)"
+        logger.error("price list NOT published service=%s: %s", service_name, e)
+        return None
+    caps["price_list"] = f"publishing({body['version']})"
+    return asyncio.create_task(_pl.run_price_list_publisher(
+        body, billing_url=_mesh_url("billing"), api_key=api_key, caps=caps,
+    ))
 
 
 def _build_tier_provider(config: dict, redis: Redis) -> TierProvider:
@@ -2549,7 +2614,10 @@ def _wire_paid_tier_sync(
                 env=("AB0T_AUTH_AUTH_URL",), requirement=Requirement.OPTIONAL,
             ).value or ""
 
-            default_handler = _ae._build_default_credit_grant_handler(
+            # 0.7.1: the company's opt-in — a person who joins with an account they already
+            # have (auth's org.member.added) also gets the sign-up gift, once per person.
+            member_joined = _ae.member_joined_grants_enabled(config)
+            _handler_kwargs = dict(
                 initial_credits=legacy_initial_credits,
                 tier_provider=provider,
                 redis=redis,
@@ -2563,6 +2631,18 @@ def _wire_paid_tier_sync(
                 # rows — it used the in-process fallback, lost on restart.
                 ledger_store=ledger_store,
             )
+            default_handler = _ae._build_default_credit_grant_handler(
+                **_handler_kwargs, member_joined_enabled=member_joined,
+            )
+            if member_joined:
+                member_handler = _ae._build_default_credit_grant_handler(
+                    **_handler_kwargs, trigger=_ae.EVENT_MEMBER_JOINED, member_joined_enabled=True,
+                )
+                setattr(member_handler, "_ab0t_quota_default", True)
+                _ae.register_handler(_ae.EVENT_MEMBER_JOINED, member_handler)
+                logger.info("auth-event: member-joined sign-up gift ON (auth_events.grant_on_member_joined) — "
+                            "%s gets the gift once per person; subscribe your webhook to it",
+                            _ae.EVENT_MEMBER_JOINED)
 
             # Sentinel attribute so we can detect/un-register the lib-owned
             # handler later if a consumer wants to fully replace it.

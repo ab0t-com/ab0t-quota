@@ -675,6 +675,69 @@ def compose_source_event_grant_key(event_id: str) -> str:
     return f"credit_grant_event:{event_id}"
 
 
+# 0.7.1 — the sign-up gift for a person who joins a company with an account they already have.
+# Auth's `org.member.added` webhook event (data: user_id, org_id, role, join_method[,
+# workspace_org_id]) is sent for every NEW membership; `auth.user.registered` is sent only when the
+# ACCOUNT is new, so someone joining a second company never triggered that company's gift.
+EVENT_USER_REGISTERED = "auth.user.registered"
+EVENT_MEMBER_JOINED = "org.member.added"
+
+
+def compose_member_joined_grant_key(company_org_id: str, user_id: str) -> str:
+    """0.7.1 — the durable ledger key of "this person already got this company's sign-up gift",
+    written by the sign-up AND the member-joined handlers when the company opts in
+    (``auth_events.grant_on_member_joined``): once per person per company, whichever event arrives
+    first, under any tier or dedup rule. ``company_org_id`` is the event's ``data.org_id`` (the org
+    the person joined). Same key as the Go library (``authevents.MemberJoinedGrantKey``)."""
+    return f"member_joined_grant:{company_org_id}:{user_id}"
+
+
+def event_billing_org(data: dict) -> Optional[str]:
+    """0.7.1 — the org a sign-up gift lands on: the person's OWN workspace when auth names it
+    (``data.workspace_org_id``, workspace-per-user companies), else ``data.org_id``. Same rule as the
+    Go library (``Event.GetBillingOrgID``)."""
+    ws = data.get("workspace_org_id") if isinstance(data, dict) else None
+    if isinstance(ws, str) and ws.strip():
+        return ws.strip()
+    org = data.get("org_id") if isinstance(data, dict) else None
+    return org if isinstance(org, str) and org else None
+
+
+def _event_id_of(event: dict) -> str:
+    return event.get("event_id") or event.get("id") or _content_hash(event)
+
+
+def plan_member_joined_grant(event: dict, *, enabled: bool) -> dict:
+    """0.7.1 — what the member-joined handler will do with one event (pure; no I/O). Shared vectors
+    with the Go library (``authevents.PlanMemberJoinedGrant``): tests/member_joined_golden_*.json.
+
+    {"action": "grant"|"skip", "reason", "user_id", "company_org_id", "billing_org_id",
+     "once_key", "source_event_key"}"""
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+    def _s(v: Any) -> str:
+        return v if isinstance(v, str) else ""
+
+    # The Go Event getters' order: data.user_id → user_id; data.org_id → data.organization_id → tenant_id.
+    user_id = _s(data.get("user_id")) or _s(event.get("user_id"))
+    company = _s(data.get("org_id")) or _s(data.get("organization_id")) or _s(event.get("tenant_id"))
+    plan = {"action": "skip", "reason": "", "user_id": user_id, "company_org_id": company,
+            "billing_org_id": "", "once_key": "", "source_event_key": ""}
+    if not enabled:
+        plan["reason"] = "not_enabled"
+        return plan
+    if not user_id:
+        plan["reason"] = "missing_user_id"
+        return plan
+    if not company:
+        plan["reason"] = "missing_org_id"
+        return plan
+    plan.update(action="grant", reason="", billing_org_id=event_billing_org(data) or company,
+                once_key=compose_member_joined_grant_key(company, user_id),
+                source_event_key=compose_source_event_grant_key(_event_id_of(event)))
+    return plan
+
+
 async def grant_initial_credit_for_user(
     user_id: str,
     org_id: str,
@@ -687,6 +750,7 @@ async def grant_initial_credit_for_user(
     tier_registry: Optional[dict[str, Any]] = None,
     ledger_store: Any = None,
     source_event_id: Optional[str] = None,
+    once_key: Optional[str] = None,
 ) -> None:
     """Grant the configured signup credit for the user's tier, idempotently.
 
@@ -695,6 +759,11 @@ async def grant_initial_credit_for_user(
     on success), so one event produces at most one grant under ANY dedup rule — a company that
     changes ``credit_grant.dedup`` and re-handles an old event does not grant twice. New events
     follow the new rule. Omitted = exactly the previous behaviour; the billing request is unchanged.
+
+    0.7.1 — ``once_key`` (optional): one more durable "already done" key, checked before the grant
+    and written on success — the member-joined gift passes ``compose_member_joined_grant_key`` so a
+    person gets a company's gift once, whichever event (sign-up or join) arrives first. Omitted =
+    exactly the 0.7.0 behaviour.
 
     Resolution order (per ticket 20260516_paid_plan_balance_model_gap, D5):
       1. If `tier_registry` is provided AND the tier has a `credit_grant`
@@ -792,6 +861,13 @@ async def grant_initial_credit_for_user(
                 return
         except Exception as e:
             logger.warning("credit grant source-event dedup check failed user=%s err=%s", user_id, e)
+    if once_key is not None:
+        # 0.7.1: fail CLOSED — an unreadable ledger raises (the delivery is retried) rather than
+        # risk a second gift for the same person and company; nothing has been granted yet.
+        if await store.already_done(dedup_key=once_key):
+            logger.info("credit grant: %s already got this company's sign-up gift (key %s) — not "
+                        "granting again", user_id, once_key)
+            return
     try:
         if await store.already_done(dedup_key=idempotency_key):
             logger.info("credit grant already recorded (durable ledger) user=%s org=%s key=%s",
@@ -871,6 +947,16 @@ async def grant_initial_credit_for_user(
                         )
                     except Exception as e:
                         logger.warning("credit grant source-event mark failed user=%s err=%s", user_id, e)
+                if once_key is not None:  # 0.7.1: once per person per company
+                    try:
+                        await store.mark_done(
+                            dedup_key=once_key,
+                            source_handler="grant_initial_credit",
+                            source_event_id=source_event_id or idempotency_key,
+                            side_effect_id=idempotency_key,
+                        )
+                    except Exception as e:
+                        logger.warning("credit grant once-key mark failed user=%s err=%s", user_id, e)
                 logger.info(
                     "credit granted user=%s org=%s tier=%s amount=%s destination=%s",
                     user_id, org_id, tier_id, amount, destination,
@@ -961,9 +1047,22 @@ def _build_default_credit_grant_handler(
     pin_store: Optional[PinStore] = None,
     tier_registry: Optional[dict[str, Any]] = None,
     ledger_store: Any = None,
+    trigger: str = EVENT_USER_REGISTERED,
+    member_joined_enabled: bool = False,
 ) -> Handler:
     """Returns a handler that resolves billing org (if pin_store provided)
     then grants initial_credit. Composes the two primitives above.
+
+    0.7.1:
+      * the gift lands on ``data.workspace_org_id`` when the event names the person's own
+        workspace (``event_billing_org``); otherwise as before (the pin store's resolver, else
+        ``data.org_id``);
+      * ``trigger=EVENT_MEMBER_JOINED`` builds the member-joined handler (``org.member.added``):
+        ``plan_member_joined_grant`` decides, and the gift is once per person per company
+        (``compose_member_joined_grant_key``);
+      * ``member_joined_enabled`` (the company opted in): the SIGN-UP handler also checks and writes
+        that once-key, so the two events never give one person two gifts. False = the 0.7.0
+        sign-up handler exactly.
 
     When `tier_registry` is provided, the underlying call honors
     `TierConfig.credit_grant` (new schema, can route to any destination
@@ -977,21 +1076,33 @@ def _build_default_credit_grant_handler(
     """
 
     async def grant_initial_credit(event: dict) -> None:
-        data = event.get("data") or event
-        user_id = data.get("user_id")
-        event_org_id = data.get("org_id")
-        if not user_id or not event_org_id:
-            return
-
-        # If pin_store is available, resolve to user's primary billable org
-        # (workspace if workspace-per-user mode). Otherwise use event org.
-        if pin_store is not None and auth_url and mesh_api_key:
-            org_id = await resolve_billing_org(
-                user_id, fallback_org_id=event_org_id,
-                auth_url=auth_url, mesh_api_key=mesh_api_key, pin_store=pin_store,
-            )
+        if trigger == EVENT_MEMBER_JOINED:
+            # 0.7.1 — a person joined the company (any account, new or existing).
+            plan = plan_member_joined_grant(event, enabled=True)
+            if plan["action"] != "grant":
+                logger.info("member-joined gift skipped: %s", plan["reason"])
+                return
+            user_id, org_id, once_key = plan["user_id"], plan["billing_org_id"], plan["once_key"]
         else:
-            org_id = event_org_id
+            data = event.get("data") or event
+            user_id = data.get("user_id")
+            event_org_id = data.get("org_id")
+            if not user_id or not event_org_id:
+                return
+            workspace = data.get("workspace_org_id") if isinstance(data, dict) else None
+            if isinstance(workspace, str) and workspace.strip():
+                # 0.7.1: auth names the person's own workspace — the account the company bills.
+                org_id = workspace.strip()
+            elif pin_store is not None and auth_url and mesh_api_key:
+                # If pin_store is available, resolve to user's primary billable org
+                # (workspace if workspace-per-user mode). Otherwise use event org.
+                org_id = await resolve_billing_org(
+                    user_id, fallback_org_id=event_org_id,
+                    auth_url=auth_url, mesh_api_key=mesh_api_key, pin_store=pin_store,
+                )
+            else:
+                org_id = event_org_id
+            once_key = compose_member_joined_grant_key(event_org_id, user_id) if member_joined_enabled else None
 
         await grant_initial_credit_for_user(
             user_id, org_id,
@@ -1005,7 +1116,15 @@ def _build_default_credit_grant_handler(
             # fallback, as before) and the SOURCE event id — one event, at most one grant under
             # any dedup rule (the Go handler's GetEventID: event_id, else id, else a content hash).
             ledger_store=ledger_store,
-            source_event_id=(event.get("event_id") or event.get("id") or _content_hash(event)),
+            source_event_id=_event_id_of(event),
+            once_key=once_key,
         )
 
     return grant_initial_credit
+
+
+def member_joined_grants_enabled(config: Any) -> bool:
+    """0.7.1 — the company's opt-in: ``"auth_events": {"grant_on_member_joined": true}`` in
+    quota-config.json (default false: no gift for a join, exactly as before)."""
+    block = config.get("auth_events") if isinstance(config, dict) else None
+    return isinstance(block, dict) and block.get("grant_on_member_joined") is True

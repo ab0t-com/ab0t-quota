@@ -154,5 +154,9 @@ def test_setup_passes_the_receivers_ledger_to_the_default_handler():
     import inspect
     from ab0t_quota import setup as setup_mod
     src = inspect.getsource(setup_mod)
+    # 2026-11-27: setup now builds the handler kwargs once (`_handler_kwargs = dict(...)`) and passes them to both the
+    # sign-up and the member-joined handler; the ledger must be in that dict, and the call must use the dict.
+    kw = src.index("_handler_kwargs = dict(")
+    assert "ledger_store=ledger_store" in src[kw:kw + 800]
     start = src.index("_ae._build_default_credit_grant_handler(")
-    assert "ledger_store=ledger_store" in src[start:start + 800]
+    assert "**_handler_kwargs" in src[start:start + 200]
