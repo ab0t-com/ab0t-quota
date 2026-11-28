@@ -52,7 +52,7 @@ ab0t-quota[dynamo] @ git+https://github.com/ab0t-com/ab0t-quota.git     # aiobot
 ab0t-quota[all] @ git+https://github.com/ab0t-com/ab0t-quota.git        # everything
 
 # Pin to a release tag (use the latest tag from the repo's Releases page)
-ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.2
+ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.3
 
 # Local development
 pip install -e ".[dev]"
@@ -101,8 +101,11 @@ prints (`BILLING_SERVICE_API_KEY`, `PAYMENT_SERVICE_API_KEY` — or one shared
 The lib provides a generic registry for auth-event handlers. Register
 your own logic with `@on_auth_event("auth.user.registered")` and the
 lib mounts the receiver, verifies HMACs, and auto-subscribes with auth.
-Same pattern works for `auth.user.login`, `org.created`, `permission.granted`,
-and anything else auth emits.
+The same pattern works for every event type auth delivers to webhooks:
+`auth.user.registered`, `auth.user.login`, `org.member.added`,
+`org.member.removed` and `auth.agent.suspended`. Other auth event names
+(for example `org.created`) are not delivered to your receiver, so a
+handler on them never runs.
 
 ```python
 from ab0t_quota.auth_events import on_auth_event
@@ -359,7 +362,7 @@ Service --> QuotaEngine.check() --> Redis counters --> QuotaResult (allow/deny/w
 
 - **Redis** is the hot path. Every check and increment hits Redis only. Sub-5ms p99.
 - **DynamoDB** is the durable store. Single-table design with GSI for cross-org queries. Counter snapshots sync every 5 minutes. On cold start, `seed_redis()` restores counters from DynamoDB via GSI query (not scan).
-- **Tier resolution** reads the `org_tier` claim from the JWT (zero-latency). Falls back to billing-service API with Redis cache.
+- **Tier resolution** asks billing (`GET /billing/{org_id}/tier`, your billing key, Redis cache with a last-known-good tier) by default (`tier_provider.type: "mesh"`). Reading a customer's org needs the cross-customer capability on your billing key; without it the lookup is refused and a never-seen org gets `default_tier`. `"type": "jwt"` reads a claim instead (default name `org_tier`; the Go library's default is `tier`), but ab0t auth tokens carry no tier claim, so use it only when your own auth layer adds one.
 
 ## DynamoDB access patterns
 
@@ -428,7 +431,7 @@ library never invents one):
 ```json
 {
   "storage": { "redis_url": "redis://localhost:6379/0" },
-  "tier_provider": { "type": "jwt", "jwt_claim_key": "org_tier" },
+  "tier_provider": { "type": "mesh", "default_tier": "free" },
   "enforcement": { "enabled": true, "shadow_mode": false },
   "tiers": [ ... ]
 }
@@ -478,6 +481,15 @@ wiring them (0.7.0):
   Billing down is retried with capped backoff; startup never waits. The
   outcome is `price_list` in `/quota/capabilities`. Opt out with
   `"billing_integration": {"price_list": false}`.
+  `refused(403)` there means billing has not yet bound your `service_name`
+  to your service account; it is not a problem with your key, whatever the
+  log line suggests. Ask ab0t support to bind it, and send: the
+  `service_name` from `quota-config.json`, the environment, and your billing
+  consumer account email and key id (`.consumer_account.email` and
+  `.api_key.id` in the file `authsetup connect billing` saved; never the key
+  itself). Until then it is harmless while billing's price check only
+  alerts: usage is still recorded at the rates your events send. A refused
+  list is not retried, so restart the service once support confirms.
 - **Funding sources per product.** A product may say which of billing's money
   buckets can pay for it; the meter (and `BudgetChecker`) send it on every
   reserve for that product:

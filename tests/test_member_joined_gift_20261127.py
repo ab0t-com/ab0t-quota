@@ -245,7 +245,7 @@ def test_CONTROL_the_documented_block_loads():
 def test_setup_registers_the_member_handler_only_when_opted_in():
     src = (Path(ae.__file__).parent / "setup.py").read_text()
     i = src.index("member_joined = _ae.member_joined_grants_enabled(config)")
-    block = src[i:i + 1600]
+    block = src[i:i + 2400]  # 0.7.3: the provider NameError fix added 5 lines above this block
     assert "if member_joined:" in block
     j = block.index("if member_joined:")
     assert "_ae.register_handler(_ae.EVENT_MEMBER_JOINED, member_handler)" in block[j:]

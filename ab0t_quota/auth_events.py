@@ -478,7 +478,7 @@ async def _resolve_org_id_from_slug(auth_url: str, slug: str) -> Optional[str]:
         return None
 
 
-async def subscribe_on_startup(
+async def subscribe_on_startup_report(
     *,
     auth_url: Optional[str] = None,
     admin_token: Optional[str] = None,
@@ -488,8 +488,13 @@ async def subscribe_on_startup(
     watch_org_slug: Optional[str] = None,
     watch_org_id: Optional[str] = None,
     name: str = SUBSCRIPTION_NAME,
-) -> Optional[str]:
+) -> tuple:
     """Register THIS service's webhook receiver with auth, idempotently.
+
+    0.7.3: returns ``(subscription_id, missing)``. ``missing`` lists the asked-for event types an EXISTING
+    subscription for this receiver does not listen to (logged as an ERROR with the fix); it is ``[]`` when it
+    listens to all of them or when one was created. An existing subscription is never changed: auth cannot
+    edit one. ``subscribe_on_startup`` is this without ``missing``.
 
     All inputs default to env vars when not given:
       - auth_url      ← AB0T_AUTH_AUTH_URL
@@ -515,16 +520,23 @@ async def subscribe_on_startup(
 
     if event_types is None:
         event_types = registered_event_types()
+        # 0.7.3: subscribe only to types auth delivers — a type it does not deliver gets the whole
+        # create refused (or never fed). An explicit event_types list is sent as given.
+        dropped = undelivered_event_types(event_types)
+        if dropped:
+            logger.warning("auth-event auto-subscribe: not subscribing to %s — %s",
+                           ", ".join(dropped), undelivered_subscription_warning(dropped))
+            event_types = [t for t in event_types if t in DELIVERED_EVENT_TYPES]
 
     if not event_types:
-        logger.info("auth-event auto-subscribe skipped: no handlers registered")
-        return None
+        logger.info("auth-event auto-subscribe skipped: no handlers registered on an event type auth delivers")
+        return None, []
 
     if not (auth_url and admin_token and public_url and secret):
         logger.info("auth-event auto-subscribe skipped: missing one of "
                     "AB0T_AUTH_AUTH_URL, AB0T_AUTH_ADMIN_TOKEN, "
                     "AB0T_AUTH_WEBHOOK_PUBLIC_URL, AB0T_AUTH_WEBHOOK_SECRET")
-        return None
+        return None, []
 
     endpoint = f"{public_url.rstrip('/')}/api/quotas{WEBHOOK_PATH}"
     headers = {"Authorization": f"Bearer {admin_token}", "Content-Type": "application/json"}
@@ -546,12 +558,18 @@ async def subscribe_on_startup(
                 for sub in items:
                     if sub.get("endpoint") == endpoint:
                         sid = sub.get("subscription_id") or sub.get("id")
+                        have = sub.get("event_types") or []
+                        missing = [t for t in event_types if t not in have]
+                        if missing:
+                            logger.error("%s", existing_subscription_missing_events_text(
+                                sid, missing, existing_subscription_missing_fix(sid, endpoint)))
+                            return sid, missing
                         logger.info("auth-event auto-subscribe: already subscribed (id=%s)", sid)
-                        return sid
+                        return sid, []
             elif r.status_code in (401, 403):
                 logger.warning("auth-event auto-subscribe: admin token rejected (HTTP %s); "
                                "no subscription created", r.status_code)
-                return None
+                return None, []
 
             # Create
             body: dict = {
@@ -570,12 +588,45 @@ async def subscribe_on_startup(
                 sid = sub.get("subscription_id") or sub.get("id")
                 logger.info("auth-event auto-subscribe: created subscription "
                             "(id=%s, events=%s, endpoint=%s)", sid, event_types, endpoint)
-                return sid
+                return sid, []
             logger.warning("auth-event auto-subscribe: create failed HTTP %s body=%s",
                            r.status_code, r.text[:200])
     except Exception as e:
         logger.warning("auth-event auto-subscribe: error %s", e)
-    return None
+    return None, []
+
+def existing_subscription_missing_events_text(sid, missing, fix: str) -> str:
+    """0.7.3 — the ERROR both libraries print when auth already has a subscription for this receiver that does
+    not listen to some asked-for event types (shared golden ``existing_subscription_missing_events_template``)."""
+    return (f"auth-event subscription {sid} exists but does not listen to {', '.join(missing)}: those events never "
+            f"reach this service, so the sign-up gift does not arrive for them. Auth cannot edit a subscription: {fix}")
+
+
+def existing_subscription_missing_fix(sid, endpoint: str) -> str:
+    """The Python library's fix for ``existing_subscription_missing_events_text``."""
+    return (f"delete it (DELETE /events/subscriptions/{sid} with your admin token), then run `python -m ab0t_quota "
+            f"subscribe-events --endpoint {endpoint} --config quota-config.json` (or restart: auto-subscribe creates "
+            f"it); sign-ups in the gap are not delivered — `python -m ab0t_quota backfill` them")
+
+
+async def subscribe_on_startup(
+    *,
+    auth_url: Optional[str] = None,
+    admin_token: Optional[str] = None,
+    public_url: Optional[str] = None,
+    secret: Optional[str] = None,
+    event_types: Optional[list[str]] = None,
+    watch_org_slug: Optional[str] = None,
+    watch_org_id: Optional[str] = None,
+    name: str = SUBSCRIPTION_NAME,
+) -> Optional[str]:
+    """Register THIS service's webhook receiver with auth, idempotently; returns the subscription id or None.
+    Same inputs and behaviour as ``subscribe_on_startup_report`` (env-var defaults, best-effort, never blocks
+    startup), without the list of event types an existing subscription lacks."""
+    sid, _missing = await subscribe_on_startup_report(
+        auth_url=auth_url, admin_token=admin_token, public_url=public_url, secret=secret, event_types=event_types,
+        watch_org_slug=watch_org_slug, watch_org_id=watch_org_id, name=name)
+    return sid
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +732,37 @@ def compose_source_event_grant_key(event_id: str) -> str:
 # ACCOUNT is new, so someone joining a second company never triggered that company's gift.
 EVENT_USER_REGISTERED = "auth.user.registered"
 EVENT_MEMBER_JOINED = "org.member.added"
+
+# 0.7.3 — the only event types the ab0t auth service delivers to a webhook subscription (both auth
+# engines). A handler on any other type never runs from a real delivery, and a subscription to one
+# is refused or never fed. Shared with the Go library (tests/money_safety_golden_20261128.json).
+DELIVERED_EVENT_TYPES: tuple = (
+    "auth.agent.suspended", "auth.user.login", "auth.user.registered", "org.member.added", "org.member.removed",
+)
+# The Go library's pre-v0.3.2 gift names (never delivered) live only in the shared golden
+# (tests/money_safety_golden_20261128.json `never_delivered_legacy_gift_events`), not in library logic.
+
+
+def signup_gift_event_types(config: Any = None) -> list:
+    """0.7.3 — the delivered event types the sign-up gift listens on: ``auth.user.registered``, plus
+    ``org.member.added`` when the company opted in (``auth_events.grant_on_member_joined``). This is
+    what ``subscribe-events`` subscribes to by default. Pure."""
+    out = [EVENT_USER_REGISTERED]
+    if member_joined_grants_enabled(config or {}):
+        out.append(EVENT_MEMBER_JOINED)
+    return out
+
+
+def undelivered_event_types(event_types) -> list:
+    """0.7.3 — the entries of ``event_types`` auth never delivers to a webhook (sorted, unique)."""
+    return sorted({t for t in (event_types or []) if t not in DELIVERED_EVENT_TYPES})
+
+
+def undelivered_subscription_warning(event_types) -> str:
+    """The text both libraries print for a subscription / handler on types auth never delivers."""
+    return (f"auth does not deliver {', '.join(undelivered_event_types(event_types))} to webhook "
+            f"subscriptions — a handler on it never runs from a real delivery (delivered: "
+            f"{', '.join(DELIVERED_EVENT_TYPES)})")
 
 
 def compose_member_joined_grant_key(company_org_id: str, user_id: str) -> str:

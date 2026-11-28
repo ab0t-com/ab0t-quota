@@ -8,6 +8,14 @@
 
 ## 0. TL;DR
 
+> **If you are integrating your own service:** the plan-credit path below runs only
+> where Stripe has been pointed at your service's library Stripe route
+> (`POST /api/webhooks/stripe`) and payment has been switched off crediting the same
+> invoice itself — both set up with ab0t support. Without that, payment's default
+> settings credit a paid subscription invoice to the org's cash `balance` for the
+> amount paid, and no `subscription_credit` grant or downgrade reset happens. The Go
+> library (`ab0t-quota-go`) has no Stripe route, so on Go this path does not run today.
+
 When a customer pays a subscription invoice, three things must happen in our system:
 
 1. **Tier flips** — billing-service stores the new plan tier; quota limits update (e.g. 1 sandbox → 25 sandboxes)

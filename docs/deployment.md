@@ -21,7 +21,7 @@ Plus shared infrastructure already running:
 ## Order of operations
 
 ```
-1. Tag library             →  git tag v0.2.0 in shared/ab0t-quota
+1. Pin the library         →  the current release tag (v0.7.3) in your requirements.txt
 2. Build payment service   →  docker compose -f <payment-service>/docker-compose.yml build
 3. Build billing service   →  rebuild AFTER library is tagged; pulls from git tag
 4. Build your service      →  rebuild AFTER library is tagged
@@ -34,15 +34,14 @@ Plus shared infrastructure already running:
 
 ---
 
-## Step 1: Tag and publish the library
+## Step 1: Pin the library release
+
+Pin the current release tag in your service's requirements.txt (read the
+CHANGELOG and the release's `migrations/` client notice before every bump):
 
 ```bash
-cd shared/ab0t-quota
-git tag v0.2.0
-git push origin v0.2.0
+ab0t-quota @ git+https://github.com/ab0t-com/ab0t-quota.git@v0.7.3
 ```
-
-Both consumer requirements.txt files pin to `@v0.2.0`. Library is at `0.2.0` in pyproject.toml.
 
 ---
 
@@ -68,7 +67,7 @@ cd <billing-service>
 docker compose build billing
 ```
 
-This rebuild pulls `ab0t-quota @ git+...@v0.2.0` from the requirements.txt. The new code includes:
+This rebuild pulls the `ab0t-quota` tag pinned in the requirements.txt. Billing's quota module includes:
 - `app/modules/quota/engine_factory.py` (per-service bridge engine)
 - `app/modules/quota/router.py` — added `PUT /tier-catalog/{service}` and 5 bridge endpoints
 - `app/modules/quota/store.py` — catalog storage
@@ -110,28 +109,40 @@ setup run 07     # register as billing + payment consumer
 The installer verifies the published sha256 and is **idempotent — re-run the same
 command to update.** There is no separate update flag. Pin with `REF=vX.Y.Z`.
 
-Registration writes the credential to
-`~/.authmesh/<your-service>/billing-consumer.prod.json`. Export what this library
-reads, and set the org id printed by `run 07`:
+Registration writes the credentials to
+`~/.authmesh/<your-service>/billing-consumer.prod.json` and
+`payment-consumer.prod.json`. Export what this library reads, and set the org
+id printed by `run 07`:
 
 ```bash
-export AB0T_MESH_API_KEY="$(jq -r .api_key.key \
+export BILLING_SERVICE_API_KEY="$(jq -r .api_key.key \
   ~/.authmesh/<your-service>/billing-consumer.prod.json)"
+export PAYMENT_SERVICE_API_KEY="$(jq -r .api_key.key \
+  ~/.authmesh/<your-service>/payment-consumer.prod.json)"
 export AB0T_CONSUMER_ORG_ID=<your service's UUID in the mesh>
+# bridge mode and the commands below read the shared mesh credential
+export AB0T_MESH_API_KEY="$BILLING_SERVICE_API_KEY"
 ```
 
-> ⚠️ `clientsetup` prints this value as `BILLING_SERVICE_API_KEY`; this library
-> reads **`AB0T_MESH_API_KEY`**. Same value, different name — the export above is
-> the bridge.
+> The `*_SERVICE_API_KEY` names are the ones the onboarding tool prints, and
+> this library reads them first (0.7.0); `AB0T_MESH_API_KEY` is the shared last
+> fallback and the one bridge mode reads. The billing and payment URLs default to
+> production (`https://billing.service.ab0t.com`, `https://payment.service.ab0t.com`):
+> nothing to set.
 
-Load both from your secrets manager in production. **Never commit the key.**
+Load them from your secrets manager in production. **Never commit a key.**
 Reference: <https://github.com/ab0t-com/clientsetup>.
 
-The mesh API key needs the following billing scopes:
-- `BillingReader` — for `/billing/{org}/balance`, `/usage`, etc. (proxy reads)
-- `BillingAdmin` — for `PUT /billing/tier-catalog/{service}` (catalog publish on startup)
+The billing key needs read access for `/billing/{org}/balance`, `/usage`, etc.
+(proxy reads). Publishing your tier catalog and price list at startup is a
+separate permission billing grants per service name: until billing has bound
+your `service_name` to your service account, the publish is refused (`403`;
+the price list shows `refused(403)` in `/quota/capabilities`). That is not a
+problem with your key; ask ab0t support to bind it (send the `service_name`, the
+environment, and the billing consumer account email and key id from the file
+above — never the key). It is harmless while billing's price check only alerts.
 
-The setup script handles this; verify with:
+Verify the key with:
 
 ```bash
 curl -H "X-API-Key: $AB0T_MESH_API_KEY" \
@@ -348,7 +359,11 @@ file an issue with the failing UJ output.
 ### <your-service>/.env (production)
 
 ```bash
-# Single mesh credential the library uses for all upstreams
+# The keys `authsetup connect billing|payment` prints (read first since 0.7.0);
+# the billing/payment URLs default to production, nothing to set
+BILLING_SERVICE_API_KEY=ab0t_sk_live_xxx
+PAYMENT_SERVICE_API_KEY=ab0t_sk_live_xxx
+# Shared last fallback for both keys; the one credential bridge mode reads
 AB0T_MESH_API_KEY=ab0t_sk_live_xxx
 AB0T_CONSUMER_ORG_ID=00000000-0000-0000-0000-000000000000
 
@@ -433,8 +448,8 @@ If sandbox fails after deploy:
 ```bash
 cd <your-service>
 
-# Revert to the last known-good library version
-sed -i 's/@v0.2.0/@v0.1.0/' requirements.txt
+# Revert to the last known-good library version: pin the previous tag
+# (for example @v0.7.3 back to @v0.7.2) in requirements.txt
 
 # Rebuild and restart
 docker compose build sandbox

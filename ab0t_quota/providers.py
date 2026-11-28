@@ -44,21 +44,53 @@ class TierProvider(ABC):
 class JWTTierProvider(TierProvider):
     """Read tier from JWT token claims. Zero network calls.
 
-    Requires auth-service to embed `org_tier` in the JWT.
+    Needs a token issuer that embeds the claim. Tokens issued by the ab0t auth service carry NO tier
+    claim — for those use the mesh provider (billing's tier for the org).
     Falls back to default_tier if claim is missing.
+
+    0.7.3: ``legacy_claim_keys`` (``("tier",)`` when the config sets no ``jwt_claim_key``) are read when
+    the claim is absent, and only when their value names a tier in ``known_tiers`` — the Go library's
+    old default claim, so one token gives one tier in both libraries. The first token without the claim
+    logs one warning per process.
 
     Usage:
         provider = JWTTierProvider(claim_key="org_tier", default_tier="free")
         tier = await provider.get_tier(org_id, token_claims=user.token_claims)
     """
 
-    def __init__(self, claim_key: str = "org_tier", default_tier: str = "free"):
+    def __init__(self, claim_key: str = "org_tier", default_tier: str = "free", *,
+                 legacy_claim_keys: tuple = (), known_tiers=None):
         self._claim_key = claim_key
         self._default_tier = default_tier
+        self._legacy_claim_keys = tuple(legacy_claim_keys or ())
+        self._known_tiers = frozenset(known_tiers or ())
+        self._warned_missing = False
 
     async def get_tier(self, org_id: str, **kwargs) -> str:
-        claims = kwargs.get("token_claims", {})
-        return claims.get(self._claim_key, self._default_tier)
+        claims = kwargs.get("token_claims", {}) or {}
+        tier, source = resolve_jwt_tier(claims, claim_key=self._claim_key, default_tier=self._default_tier,
+                                        legacy_claim_keys=self._legacy_claim_keys, known_tiers=self._known_tiers)
+        if source == "default" and not self._warned_missing:
+            self._warned_missing = True
+            from .config_schema import jwt_missing_claim_warning
+            logger.warning("%s", jwt_missing_claim_warning(self._claim_key, self._default_tier))
+        return tier
+
+
+def resolve_jwt_tier(claims, *, claim_key: str, default_tier: str, legacy_claim_keys=(),
+                     known_tiers=()) -> tuple:
+    """0.7.3 — pure: (tier, source) for one token's claims. source = "claim" | "legacy" | "default".
+    The claim's value is used as given (as before); a legacy claim only when it names a known tier.
+    Shared vectors: tests/money_safety_golden_20261128.json "jwt_claim"."""
+    claims = claims if isinstance(claims, dict) else {}
+    if claim_key in claims:
+        return claims[claim_key], "claim"
+    known = set(known_tiers or ())
+    for key in legacy_claim_keys or ():
+        value = claims.get(key)
+        if isinstance(value, str) and value in known:
+            return value, "legacy"
+    return default_tier, "default"
 
 
 class AuthServiceTierProvider(TierProvider):

@@ -329,7 +329,9 @@ class TestSubscribeOnStartup:
     async def test_subscribes_only_to_registered_event_types(self, monkeypatch):
         async def h(e): pass
         ae.register_handler("auth.user.registered", h)
-        ae.register_handler("org.created", h)
+        # 0.7.3: a second DELIVERED type (org.created is never delivered to a webhook, so auto-subscribe
+        # now leaves it out — pinned in tests/test_never_astray_20261128.py).
+        ae.register_handler("org.member.removed", h)
 
         captured = {}
         def capture_post(method, url, kwargs):
@@ -344,7 +346,7 @@ class TestSubscribeOnStartup:
             auth_url="https://auth.test", admin_token="t",
             public_url="https://app.test", secret="s",
         )
-        assert set(captured["body"]["event_types"]) == {"auth.user.registered", "org.created"}
+        assert set(captured["body"]["event_types"]) == {"auth.user.registered", "org.member.removed"}
 
     @pytest.mark.asyncio
     async def test_env_defaults(self, monkeypatch):

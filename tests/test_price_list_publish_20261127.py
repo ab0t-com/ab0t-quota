@@ -141,8 +141,11 @@ def test_backoff_is_capped():
     assert max(sleeps.calls) <= pl.RETRY_MAX_INTERVAL_SECONDS
 
 
+# 0.7.3: a 403 is no longer "never retried" — it is retried rarely (every 6 h, capped) with a state
+# that says what it means; its contract lives in tests/test_never_astray_20261128.py. 401 keeps the
+# old "refused, not retried" rule in its place here.
 @pytest.mark.parametrize("status,outcome,cap", [(404, pl.OUTCOME_UNSUPPORTED, "unsupported"),
-                                                (403, pl.OUTCOME_REFUSED, "refused(403)"),
+                                                (401, pl.OUTCOME_REFUSED, "refused(401)"),
                                                 (422, pl.OUTCOME_REFUSED, "refused(422)")])
 def test_404_and_refusals_are_not_retried(status, outcome, cap):
     billing, caps, sleeps = FakeBilling([status, 200]), {}, Sleeps()

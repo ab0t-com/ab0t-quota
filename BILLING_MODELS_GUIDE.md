@@ -92,7 +92,7 @@ Each tier has these fields (✦ = required, ✧ = library default applies if omi
 | `tier_id` ✦ | string | Lowercase, snake_case-friendly. Stable identifier. |
 | `display_name` ✦ | string | Shown to users in the UI. |
 | `sort_order` ✦ | int | Used for downgrade detection. Free=0, paid tiers increase from there. |
-| `billing_model` ✧ | enum | Default: `capacity_only`. See list below. |
+| `billing_model` ✧ | enum | Default: `capacity_only`. See list below. **Names differ per runtime:** this library accepts `capacity_only`, `consumption_only`, `subscription_with_credits`, `subscription_unlock_only` (plus experimental `subscription_with_overage`, `seat_based`, `metered`, refused unless `AB0T_QUOTA_ALLOW_EXPERIMENTAL_BILLING_MODELS=true`) and refuses any other name when the file loads; the Go library accepts `consumption_only`, `subscription_unlock_only`, `subscription_with_credits`, `free_tier`, `enterprise` (plus experimental `metered_billing`, `one_time_purchase`) and only warns on `capacity_only`. For a file both runtimes read, leave `billing_model` out on free and enterprise tiers. `rollover_unlimited` and the `balance` destination exist only in this library. `trigger: "scheduled_period_start"` is accepted but never fires in either runtime. |
 | `price` ✧ | object | Required if `billing_model` is subscription-based. |
 | `credit_grant` ✧ | object | Required for `subscription_with_credits`. See lifecycle table. |
 | `limits` ✦ | object | Resource caps. Keys are resource_keys you define. |
@@ -377,14 +377,11 @@ For each archetype above, here's what your service + payment-service + ab0t-quot
 
 ### For any model with `subscription_*`:
 
-1. **`payment-service`** must set `subscription_data.metadata = {"org_id": org_id, "plan_id": plan_id}` on Stripe Checkout sessions. (Lands in `payment/output/app/api/routes/checkout.py:~1281`.)
+1. **`payment-service`** must set `subscription_data.metadata = {"org_id": org_id, "plan_id": plan_id}` on Stripe Checkout sessions (its checkout endpoints do).
 
-2. **`ab0t-quota`** must receive paid-invoice events — `invoice.paid` and/or `invoice.payment_succeeded` (the lib accepts both). Options:
-   - Direct HTTP POST from payment-service to a consumer endpoint (consumer registers its URL).
-   - SNS event mesh (payment-service publishes; consumers subscribe).
-   - (Today: this is consumer-specific wiring; not built into the library.)
+2. **Stripe's paid-invoice events must reach the library's Stripe route.** With `setup_quota(enable_paid=True)`, your billing/payment key and `AB0T_CONSUMER_ORG_ID` set, the library mounts `POST /api/webhooks/stripe`. It verifies the `Stripe-Signature` with `AB0T_QUOTA_STRIPE_WEBHOOK_SECRET` (unset: it answers `500 Server config error`), calls `handle_subscription_invoice_paid()` for `invoice.paid` / `invoice.payment_succeeded` and `reset_subscription_credit_on_tier_change()` for subscription changes, then forwards the event to payment. **You do not call these helpers yourself.** Pointing Stripe at this route, and switching payment off crediting the same invoice, is set up with ab0t support; you cannot do it alone.
 
-3. **Your service** must call `handle_subscription_invoice_paid()` from `ab0t_quota.billing.subscription_credit` when an invoice event arrives. The library does the lookup, dispatch, and billing-service call.
+3. **Until that is set up**, payment's default settings credit a paid subscription invoice to the org's cash `balance` for the amount paid, and the tier's `credit_grant` is not applied. The Go library has no Stripe route at all, so on Go the plan credit and downgrade reset are not executed today.
 
 ### For any model with `credit_grant`:
 
@@ -392,7 +389,7 @@ For each archetype above, here's what your service + payment-service + ab0t-quot
 
 ### For downgrade reset support:
 
-5. **Your service must call** `reset_subscription_credit_on_tier_change()` from `ab0t_quota.billing.subscription_credit` AFTER `billing.set_tier()` succeeds. The library handles the policy check + safety guard internally.
+5. The reset runs inside the same Stripe route (step 2), after the tier change; the library handles the policy check and the safety guard. Without that route set up, nothing resets the credit on a downgrade.
 
 ### For top-up (Archetype B / D):
 
@@ -430,7 +427,7 @@ Check that:
 1. The `Plan` record in payment-service has the right `plan_id` set when checkout is created.
 2. The Stripe Checkout session has `subscription_data.metadata.org_id` populated (post-Phase-2.1).
 3. Your `quota-config.json` tier has `billing_model: "subscription_with_credits"` AND `credit_grant.trigger: "subscription_invoice_paid"`.
-4. The webhook handler is wired (Phase 2.2 delivery — consumer-specific today).
+4. Stripe's events reach the library's `POST /api/webhooks/stripe` route (Required wiring, step 2) — set up with ab0t support. Without it, payment credits the invoice amount as cash balance instead.
 5. The Stripe Invoice has `metadata.org_id` set (Stripe propagates this from subscription_data, not from session.metadata).
 
 ### "Downgrade isn't resetting subscription_credit"
@@ -438,7 +435,7 @@ Check that:
 Check that:
 1. The old tier has `credit_grant.reset_on_downgrade: true` (it's the default — only check if you explicitly turned it off).
 2. The `sort_order` on both tiers is set and the new one is strictly less than the old.
-3. Your service is calling `reset_subscription_credit_on_tier_change()` after `set_tier()`.
+3. Stripe's subscription events reach the library's Stripe route (Required wiring, step 2), which runs the reset.
 4. The stored `subscription_credit_source_tier` matches the old tier you're downgrading from (the safety check). If a different subscription's grant overwrote this, the reset is correctly refused — see Option C migration ticket for the long-term fix.
 
 ### "Spending isn't draining `subscription_credit`"

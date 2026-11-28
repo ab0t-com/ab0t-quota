@@ -19,6 +19,8 @@ SHARED = [
     "member_joined_golden_20261127.json",
     "config_default_warnings_golden_20261127.json",
     "signup_gift_key_golden_20261127.json",
+    "billing_models_golden_20261128.json",   # 0.7.3 / v0.3.2 — one billing_model name set
+    "money_safety_golden_20261128.json",     # 0.7.3 / v0.3.2 — delivered events, JWT claim, 403, doctor --money
 ]
 
 

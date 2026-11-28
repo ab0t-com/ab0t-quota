@@ -51,6 +51,33 @@ Go's `quotactl doctor` runs full `quota.Setup` (it may create the declared
 tables and loads the counter script) and says so in its output; the Python
 doctor's only server-visible write is the disclosed `SCRIPT LOAD`.
 
+### `doctor --money` — "will money move correctly?" (0.7.3)
+
+```bash
+python -m ab0t_quota doctor --money [--config PATH] [--json] [--fail-on-risk]
+    [--environment prod|staging|dev] [--service-url URL]
+    [--live [--org ORG --expect-tier TIER]] [--timeout SECONDS]
+```
+
+Eight money-safety checks, each graded `good` / `attention` / `risk` / `not_checked` with the exact fix:
+M1 paid mode, M2 price list bound in billing, M3 the sign-up gift listens on events auth delivers,
+M4 the tier a paying org resolves to, M5 the `billing_model` names this runtime accepts, M6 no dev
+escapes in prod, M7 negative balance, M8 an alert on gifts that failed for good. It contacts
+**nothing** unless asked:
+
+| Flag | Meaning |
+|---|---|
+| `--money` | run the money checklist instead of the posture grading |
+| `--environment` | `prod` / `staging` / `dev`; default `$AB0T_ENVIRONMENT`, then `$ENVIRONMENT` |
+| `--service-url` | the running service's base URL: read its `/quota/capabilities` (what is really on) |
+| `--live` | read-only requests: auth's webhook subscriptions (`AB0T_AUTH_ADMIN_TOKEN`), billing's tier for `--org`, the handler ledger |
+| `--org` | (with `--live`) an org that pays: check the tier it resolves to |
+| `--expect-tier` | the tier `--org` should resolve to |
+
+Exit `0`; `1` with `--fail-on-risk` and any `risk`; `2` config error (nothing contacted); `4` a bug in
+ab0t-quota. Go parity: `quotactl doctor --money` runs the same eight checks with the same flags, except
+`--service-url` (Python only).
+
 ## `provision` — "give me conforming infrastructure" (the vehicle)
 
 ```bash
@@ -79,7 +106,7 @@ resources** — emit-and-let-them-apply.
 
 ```bash
 python -m ab0t_quota subscribe-events --endpoint URL [--auth-url URL]
-    [--org-id ORG] [--name NAME]
+    [--org-id ORG] [--name NAME] [--events TYPES] [--config PATH]
 python -m ab0t_quota events [--user-id ID] [--status S] [--handler H]
     [--event-id ID] [--since 24h] [--limit N] [--format table|json]
 python -m ab0t_quota replay --handler H --event-id ID [--webhook-url URL]
@@ -90,7 +117,7 @@ python -m ab0t_quota delete-user --user-id ID --confirm
 
 | Verb | Purpose | Notes |
 |---|---|---|
-| `subscribe-events` | register the webhook subscription against auth | `--auth-url` defaults to `$AB0T_AUTH_AUTH_URL`; `--org-id` filter recommended; `--name` defaults to `ab0t-quota-credit-grant` |
+| `subscribe-events` | register the webhook subscription against auth | `--auth-url` defaults to `$AB0T_AUTH_AUTH_URL`; `--org-id` filter recommended; `--name` defaults to `ab0t-quota-credit-grant`; `--events` (comma-separated) defaults to `auth.user.registered`, plus `org.member.added` when the config (`--config`) sets `auth_events.grant_on_member_joined`. A type auth never delivers is warned about |
 | `events` | query the handler ledger | `--status` one of `in_progress`/`success`/`skipped`/`failed`/`failed_permanent`; `--since` accepts `1h`/`24h`/`7d`/ISO; `--limit` default 50; `--format` default `table` |
 | `replay` | re-fire a handler for one event from the stored snapshot | `--webhook-url` defaults to `$AB0T_AUTH_WEBHOOK_PUBLIC_URL/api/quotas/_webhooks/auth` |
 | `backfill` | fire synthetic events for users who pre-existed the handler | `--event-type` defaults to `auth.user.registered` |

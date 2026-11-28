@@ -235,6 +235,64 @@ def default_divergence_warnings(config: Mapping[str, Any]) -> list:
     return out
 
 
+def billing_model_warnings(config: Mapping[str, Any]) -> list:
+    """0.7.3 — per tier, in order: a billing_model that is the Go library's name for one of ours (an
+    alias, accepted), and a credit_grant whose trigger no runtime fires (``scheduled_period_start``:
+    accepted, never given). The texts both libraries print (tests/billing_models_golden_20261128.json).
+    Pure; ``setup_quota`` logs each at WARNING."""
+    from .models.core import BILLING_MODEL_ALIASES, billing_model_alias_warning, scheduled_grant_never_fires_warning
+    out: list = []
+    tiers = config.get("tiers") if isinstance(config, Mapping) else None
+    for tier in tiers if isinstance(tiers, list) else []:
+        if not isinstance(tier, Mapping):
+            continue
+        tier_id = str(tier.get("tier_id", ""))
+        bm = tier.get("billing_model")
+        if isinstance(bm, str) and bm in BILLING_MODEL_ALIASES:
+            out.append(billing_model_alias_warning(tier_id, bm))
+        grant = tier.get("credit_grant")
+        if isinstance(grant, Mapping) and grant.get("trigger") == "scheduled_period_start":
+            out.append(scheduled_grant_never_fires_warning(tier_id))
+    return out
+
+
+#: 0.7.3 — the default token claim both libraries read the tier from (tier_provider "jwt"), and the
+#: Go library's old default, read as a fallback (tests/money_safety_golden_20261128.json "jwt_claim").
+JWT_DEFAULT_CLAIM = "org_tier"
+JWT_LEGACY_CLAIM = "tier"
+
+
+def jwt_startup_warning(claim: str, default_tier: str) -> str:
+    """The text both libraries print at startup for tier_provider "jwt"."""
+    return (f'tier_provider "jwt" reads the token claim "{claim}": tokens issued by the ab0t auth service '
+            f'(https://auth.service.ab0t.com) carry no tier claim, so unless your own token issuer adds '
+            f'"{claim}" every customer resolves to default_tier "{default_tier}" — for ab0t-issued tokens use '
+            f'"tier_provider": {{"type": "mesh"}} (the tier billing holds for the org)')
+
+
+def jwt_missing_claim_warning(claim: str, default_tier: str) -> str:
+    """The text both libraries print (once per process) the first time a token lacks the claim."""
+    return (f'tier_provider "jwt": a token carried no "{claim}" claim — this customer resolved to '
+            f'default_tier "{default_tier}" (logged once per process)')
+
+
+def tier_provider_warnings(config: Mapping[str, Any], *, billing_key_present: bool,
+                           billing_url: str = "https://billing.service.ab0t.com") -> list:
+    """0.7.3 — what the tier source will actually do, said at startup: ``jwt`` (auth's tokens carry no
+    tier claim) and ``mesh`` with no billing key (every customer gets default_tier). Pure."""
+    tp = config.get("tier_provider") if isinstance(config, Mapping) else None
+    tp = tp if isinstance(tp, Mapping) else {}
+    kind = tp.get("type", "mesh")
+    default_tier = str(tp.get("default_tier", "free"))
+    if kind == "jwt":
+        return [jwt_startup_warning(str(tp.get("jwt_claim_key") or JWT_DEFAULT_CLAIM), default_tier)]
+    if kind in ("mesh", "billing") and not billing_key_present:
+        return [f'tier_provider "mesh" has no billing key (BILLING_SERVICE_API_KEY — the key `authsetup connect '
+                f'billing` prints — is not set): every tier lookup at {billing_url} fails and '
+                f'every customer resolves to default_tier "{default_tier}", paying or not']
+    return []
+
+
 def generate_schema() -> dict:
     """The committed quota-config-schema.json content — generated from the
     same tables `validate_config` enforces, so the artifact cannot drift

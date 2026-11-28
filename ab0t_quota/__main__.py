@@ -24,6 +24,23 @@ import sys
 import httpx
 
 
+def subscribe_event_types(events_arg=None, config_path=None) -> list:
+    """0.7.3 — the event types `subscribe-events` subscribes to: ``--events`` when given, else the ones
+    the sign-up gift listens on — ``auth.user.registered``, plus ``org.member.added`` when the config
+    (``--config`` / QUOTA_CONFIG_PATH / the usual search) opts in to the member-joined gift. It used to
+    send ``auth.user.registered, auth.user.login`` whatever the config said."""
+    from .auth_events import signup_gift_event_types
+    if events_arg:
+        return [t.strip() for t in events_arg.split(",") if t.strip()]
+    config = {}
+    try:
+        from .config import load_config
+        config = load_config(config_path) or {}
+    except Exception:
+        config = {}
+    return signup_gift_event_types(config)
+
+
 def _subscribe_events(args) -> int:
     auth_url = (args.auth_url or os.getenv("AB0T_AUTH_AUTH_URL") or "").rstrip("/")
     endpoint = args.endpoint
@@ -48,9 +65,13 @@ def _subscribe_events(args) -> int:
     else:
         headers["X-API-Key"] = api_key
 
+    from .auth_events import undelivered_event_types, undelivered_subscription_warning
+    event_types = subscribe_event_types(getattr(args, "events", None), getattr(args, "config", None))
+    if undelivered_event_types(event_types):
+        print(f"WARNING: {undelivered_subscription_warning(event_types)}", file=sys.stderr)
     body = {
         "name": name,
-        "event_types": ["auth.user.registered", "auth.user.login"],
+        "event_types": event_types,
         "endpoint": endpoint,
         "secret": secret,
     }
@@ -65,7 +86,18 @@ def _subscribe_events(args) -> int:
             existing = (r.json() or {}).get("items") or r.json() or []
             for sub in existing if isinstance(existing, list) else []:
                 if sub.get("endpoint") == endpoint:
-                    print(f"subscription already exists: {sub.get('subscription_id') or sub.get('id')}")
+                    sid = sub.get("subscription_id") or sub.get("id")
+                    have = list(sub.get("event_types") or [])
+                    missing = [t for t in event_types if t not in have]
+                    if missing:
+                        # 0.7.3: an existing subscription that lacks the gift's events is not "done" —
+                        # no gift arrives through it. Say so and fail, instead of exit 0.
+                        print(f"subscription {sid} exists for {endpoint} but listens to "
+                              f"{', '.join(have) or 'nothing'}; it lacks {', '.join(missing)}. Auth cannot edit "
+                              f"a subscription: delete it (DELETE /events/subscriptions/{sid}) and re-run this "
+                              f"command.", file=sys.stderr)
+                        return 1
+                    print(f"subscription already exists: {sid}")
                     return 0
 
         r = client.post(f"{auth_url}/events/subscriptions", headers=headers, json=body)
@@ -321,6 +353,9 @@ def _doctor(args) -> int:
     "is what boots production-grade" — and says what it could not check."""
     import asyncio as _asyncio
 
+    if getattr(args, "money", False):
+        return _doctor_money(args)
+
     from .preflight import EXIT_INTERNAL, run_doctor
 
     emit = (lambda s: print(s, file=sys.stderr)) if args.json_out else print
@@ -343,6 +378,39 @@ def _doctor(args) -> int:
     if args.json_out:
         print(json.dumps(doc.to_json(), indent=2))
     return doc.exit_code
+
+
+def _doctor_money(args) -> int:
+    """0.7.3 — `doctor --money`: the eight money-safety checks (ab0t_quota/money_doctor.py). Contacts
+    nothing unless --service-url / --live. Exit: 0, or 1 with --fail-on-risk and a risk; 2 config error;
+    4 internal."""
+    import asyncio as _asyncio
+
+    from . import money_doctor as md
+    from .config import load_config
+    from .errors import QuotaConfigError
+    try:
+        config = load_config(args.config)
+    except QuotaConfigError as e:
+        print(f"CONFIG ERROR — nothing was contacted: {e}", file=sys.stderr)
+        return 2
+    try:
+        facts = _asyncio.run(md.gather_facts(
+            config, environment=args.environment, org=args.org, expect_tier=args.expect_tier,
+            service_url=args.service_url, live=args.live and not args.offline, timeout=args.timeout))
+        findings = md.money_checklist(config, facts)
+    except Exception as e:  # exit 4: a bug in US, never the consumer's env
+        print(f"doctor --money internal error (a bug in ab0t-quota — please report it): "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 4
+    code = 1 if (args.fail_on_risk and any(f["grade"] == "risk" for f in findings)) else 0
+    if args.json_out:
+        print(json.dumps({"schema": "ab0t-quota/doctor-money/v1", "runtime": "python",
+                          "facts": facts, "findings": findings, "exit_code": code}, indent=2, default=str))
+    else:
+        print(md.render(findings))
+        print(f"\nDOCTOR --money VERDICT: exit {code}")
+    return code
 
 
 def _provision(args) -> int:
@@ -434,6 +502,18 @@ def main(argv=None) -> int:
     dr.add_argument("--timeout", type=float, default=5.0, help="per-probe timeout seconds")
     dr.add_argument("--no-script-load", action="store_true",
                     help="skip D-73's SCRIPT LOAD (doctor's one server-visible write)")
+    # 0.7.3 — the money-safety checklist (paid mode, price list, gift events, tier of a paying org,
+    # billing_model for this runtime, dev escapes, negative balance, failed gifts).
+    dr.add_argument("--money", action="store_true",
+                    help="run the money-safety checklist instead of the posture grading; contacts nothing "
+                         "unless --service-url or --live")
+    dr.add_argument("--service-url", help="(--money) the running service's base URL: read its /quota/capabilities")
+    dr.add_argument("--live", action="store_true",
+                    help="(--money) read-only requests: auth's subscriptions (AB0T_AUTH_ADMIN_TOKEN), billing's "
+                         "tier for --org, the declared handler ledger")
+    dr.add_argument("--org", help="(--money --live) an org that pays: check the tier it resolves to")
+    dr.add_argument("--expect-tier", help="(--money) the tier --org should resolve to")
+    dr.add_argument("--environment", help="(--money) prod | staging | dev (default $AB0T_ENVIRONMENT / $ENVIRONMENT)")
     dr.set_defaults(func=_doctor)
 
     # provision — T-2/T-3 (tooling lane): the vehicle. Emits artifacts from
@@ -473,6 +553,9 @@ def main(argv=None) -> int:
     s.add_argument("--endpoint", required=True, help="public webhook URL on the consumer service")
     s.add_argument("--org-id", help="filter to this end-users org_id (recommended)")
     s.add_argument("--name", help="subscription name (default: ab0t-quota-credit-grant)")
+    s.add_argument("--events", help="comma-separated event types (default: auth.user.registered, plus "
+                                    "org.member.added when the config sets auth_events.grant_on_member_joined)")
+    s.add_argument("--config", help="quota-config.json for the default events (default: the usual search)")
     s.set_defaults(func=_subscribe_events)
 
     # events — query the ledger

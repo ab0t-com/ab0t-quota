@@ -145,8 +145,13 @@ error codes: `docs/error-codes.md`.
 
 ## 3. Mesh credentials
 
-* `AB0T_MESH_API_KEY` — required for the paid surface and for bridge mode.
-* `AB0T_CONSUMER_ORG_ID` — required with `enable_paid`.
+* `BILLING_SERVICE_API_KEY` / `PAYMENT_SERVICE_API_KEY` — the keys
+  `authsetup connect billing|payment` prints; read first for the paid surface
+  (0.7.0). The billing and payment URLs default to production.
+* `AB0T_MESH_API_KEY` — the shared last fallback for both keys, and required
+  for bridge mode.
+* `AB0T_CONSUMER_ORG_ID` — required with `enable_paid` (the checkout, portal and
+  Stripe webhook routes are mounted only when it is set).
 * `AB0T_QUOTA_STRIPE_WEBHOOK_SECRET` — the ONLY Stripe webhook secret name
   read (0.7); unset ⇒ the webhook route refuses as unconfigured, loudly.
 * Optional auth-events: `AB0T_AUTH_WEBHOOK_SECRET`,

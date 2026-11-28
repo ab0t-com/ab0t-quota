@@ -33,6 +33,12 @@ done. 5xx / timeout / connection error = retried with capped backoff (30, 60, 12
 would be refused the same way). The outcome is in the capability snapshot (``price_list``, plus
 ``price_list_publish_attempts`` / ``price_list_publish_failures``). Off switch:
 ``"billing_integration": {"price_list": false}``.
+
+0.7.3 — a 403 is different: it means billing has not (yet) bound this service name to the calling
+account, which changes on billing's side without a restart here. It is retried RARELY: every
+``REFUSED_403_RETRY_SECONDS`` (6 h), at most ``REFUSED_403_MAX_RETRIES`` (28: one week), with a
+capability string that says what it means (``refused(403: billing has not bound …)``; shared with the
+Go library, tests/money_safety_golden_20261128.json). After the last retry it stops until restart.
 """
 
 from __future__ import annotations
@@ -60,6 +66,15 @@ OUTCOME_PUBLISHED = "published"
 OUTCOME_RETRY = "retry"
 OUTCOME_UNSUPPORTED = "unsupported"
 OUTCOME_REFUSED = "refused"
+
+#: 0.7.3 — a 403 (billing has not bound this service name to the calling account) is retried rarely.
+REFUSED_403_RETRY_SECONDS = 21600
+REFUSED_403_MAX_RETRIES = 28
+_NOT_BOUND = ("billing has not bound this service name to your account yet — not a key problem; run "
+              "authsetup status and send its price-list request to ab0t support")
+REFUSED_403_RETRYING_STATE = f"refused(403: {_NOT_BOUND}; retrying every 6h)"
+REFUSED_403_GAVE_UP_STATE = (f"refused(403: {_NOT_BOUND}; gave up after {REFUSED_403_MAX_RETRIES} retries — "
+                             f"restart the service to try again)")
 
 
 class PriceListError(ValueError):
@@ -197,6 +212,7 @@ async def run_price_list_publisher(body: Mapping[str, Any], *, billing_url: str,
     (the service is stopping) propagates."""
     caps = caps if caps is not None else {}
     attempt = 0
+    refused_403_retries = 0
     service, version = body["service_name"], body["version"]
     while True:
         attempt += 1
@@ -213,6 +229,24 @@ async def run_price_list_publisher(body: Mapping[str, Any], *, billing_url: str,
             logger.warning("price list NOT published service=%s: billing answered 404 (no price-list route "
                            "yet) — not retried; usage is billed at the rates your events send", service)
             return outcome
+        if outcome == OUTCOME_REFUSED and status == 403:
+            # 0.7.3: not a key problem — billing has not bound this service name to this account.
+            # That is fixed on billing's side (or by re-running setup) without a restart here, so
+            # retry rarely, capped, and say what it means.
+            if refused_403_retries >= REFUSED_403_MAX_RETRIES:
+                caps["price_list"] = REFUSED_403_GAVE_UP_STATE
+                logger.error("price list REFUSED by billing service=%s status=403 — %s; gave up after %d "
+                             "retries (restart the service to try again)", service, _NOT_BOUND,
+                             refused_403_retries)
+                return outcome
+            refused_403_retries += 1
+            caps["price_list"] = REFUSED_403_RETRYING_STATE
+            logger.error("price list REFUSED by billing service=%s status=403 — %s. Retrying in %ds "
+                         "(%d of %d); billing cannot check usage rates for this service until it lands",
+                         service, _NOT_BOUND, REFUSED_403_RETRY_SECONDS, refused_403_retries,
+                         REFUSED_403_MAX_RETRIES)
+            await sleep(REFUSED_403_RETRY_SECONDS)
+            continue
         if outcome == OUTCOME_REFUSED:
             caps["price_list"] = f"refused({status})"
             logger.error("price list REFUSED by billing service=%s status=%s — not retried (a retry would be "

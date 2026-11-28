@@ -65,20 +65,28 @@ idempotent — to update, run the exact same command again.** There is no separa
 update flag. Pin a version with `REF=vX.Y.Z`, or relocate with
 `PREFIX=$HOME/.local`.
 
-Registration writes your credential to
-`~/.authmesh/<your-service>/billing-consumer.prod.json`. Export what this library
-reads:
+Registration writes your credentials to
+`~/.authmesh/<your-service>/billing-consumer.prod.json` and
+`payment-consumer.prod.json`. Export what this library reads:
 
 ```sh
-export AB0T_MESH_API_KEY="$(jq -r .api_key.key \
+export BILLING_SERVICE_API_KEY="$(jq -r .api_key.key \
   ~/.authmesh/<your-service>/billing-consumer.prod.json)"
+export PAYMENT_SERVICE_API_KEY="$(jq -r .api_key.key \
+  ~/.authmesh/<your-service>/payment-consumer.prod.json)"
 export AB0T_CONSUMER_ORG_ID="<your service's mesh org UUID>"   # printed by run 07
+# bridge mode (engine_mode "bridge") only: it reads the shared mesh credential
+export AB0T_MESH_API_KEY="$BILLING_SERVICE_API_KEY"
 ```
 
-> ⚠️ **The variable name differs between the two tools.** `clientsetup` prints
-> `BILLING_SERVICE_API_KEY`; this library reads **`AB0T_MESH_API_KEY`**. It is
-> the same value — the export above is the bridge. Skipping it produces
-> `QUOTA-CFG-007: bridge mode without its mesh API key`.
+> The two `*_SERVICE_API_KEY` names are the ones `authsetup connect billing|payment`
+> prints, and this library reads them first (0.7.0). The billing and payment URLs
+> default to production (`https://billing.service.ab0t.com`,
+> `https://payment.service.ab0t.com`): nothing to set. `AB0T_MESH_API_KEY` is the
+> shared last fallback for both keys and the one credential bridge mode reads; in
+> bridge mode, skipping it produces `QUOTA-CFG-007: bridge mode without its mesh API key`.
+> `AB0T_CONSUMER_ORG_ID` is needed for the paid routes (checkout, portal, the Stripe
+> webhook route).
 
 Load the key from your secrets manager in production. **Never commit it.**
 
@@ -314,12 +322,18 @@ mesh.
   (`invoice.paid` and `invoice.payment_succeeded` — the lib accepts both)
   are dispatched into the lib's tier-aware handler, which reads your
   `credit_grant` config and grants accordingly. No tier IDs or amounts
-  in payment-service code.
+  in payment-service code. This only happens when Stripe sends its events
+  to this route, which ab0t support sets up with you (payment must also
+  stop crediting the same invoice itself). Until then, with payment's
+  default settings, a paid subscription invoice is credited to the org's
+  cash balance for the amount paid, not as your plan credit.
 - **No PCI scope.** Card numbers never touch your service.
 - **No tier definitions in code.** Edit `quota-config.json` (no deploy
   needed, library publishes the new catalog to ab0t on next startup).
-- **No upstream URLs in your env.** One credential
-  (`AB0T_MESH_API_KEY`), library resolves URLs internally.
+- **No upstream URLs in your env.** The billing and payment URLs default
+  to production; set the keys `authsetup connect billing|payment` prints
+  (`BILLING_SERVICE_API_KEY`, `PAYMENT_SERVICE_API_KEY`), or the shared
+  `AB0T_MESH_API_KEY` as the last fallback.
 - **No counter implementation.** Library handles gauges, rates,
   accumulators, sliding windows, idempotency, per-user partitions.
 
@@ -504,7 +518,7 @@ The full set you need:
 | `BILLING_SERVICE_URL` | no | `https://billing.service.ab0t.com` | Override (e.g. a local stack). 0.7.0 name, printed by `authsetup connect billing`; `AB0T_MESH_BILLING_URL` is the deprecated name (still read, one warning) |
 | `PAYMENT_SERVICE_URL` | no | `https://payment.service.ab0t.com` | Same; deprecated name `AB0T_MESH_PAYMENT_URL` |
 | `AB0T_MESH_SNS_LIFECYCLE_TOPIC_ARN` | no | — | Optional SNS lifecycle topic. Without one (0.7.0), lifecycle events go to billing over HTTPS with your billing key — no topic or IAM needed |
-| `AB0T_QUOTA_STRIPE_WEBHOOK_SECRET` | no (required for Stripe webhook routes) | — | HMAC-SHA256 secret from your Stripe Dashboard webhook endpoint config. When set, the library's `POST /api/webhooks/stripe` route verifies the `Stripe-Signature` header before forwarding to payment-service. Missing/forged signatures rejected with 400. **If unset, the route 503s** — Stripe Dashboard cutover MUST set this. |
+| `AB0T_QUOTA_STRIPE_WEBHOOK_SECRET` | no (required for Stripe webhook routes) | — | HMAC-SHA256 secret from your Stripe Dashboard webhook endpoint config. When set, the library's `POST /api/webhooks/stripe` route verifies the `Stripe-Signature` header before forwarding to payment-service. Missing/forged signatures rejected with 400. **If unset, the route answers 500 `Server config error`** — Stripe Dashboard cutover MUST set this. The route is mounted only when `AB0T_CONSUMER_ORG_ID` is set. |
 | `AB0T_AUTH_WEBHOOK_SECRET` | no (required for auth-event handlers) | — | HMAC secret. When set, lib mounts `POST /api/quotas/_webhooks/auth` and dispatches received events to handlers you register via `@on_auth_event` / `register_handler`. With `enable_paid=True`, the lib AUTO-REGISTERS a default signup-credit handler that reads `tier.credit_grant` (signup trigger) and `tier.initial_credit` (legacy shim) — so a consumer with config alone gets initial-credit grants without writing any handler code. Consumer-registered handlers coexist with the default; the lib dedups via Redis flag + billing idempotency_key. |
 | `AB0T_AUTH_ADMIN_TOKEN` | no (required for auto-subscribe) | — | Bearer token with `events.subscribe` permission on auth. When set with `AB0T_AUTH_WEBHOOK_PUBLIC_URL`, lib auto-registers the subscription with auth at startup (idempotent). |
 | `AB0T_AUTH_WEBHOOK_PUBLIC_URL` | no (required for auto-subscribe) | — | Externally-reachable base URL of this service. Auth POSTs events to `<this>/api/quotas/_webhooks/auth`. |

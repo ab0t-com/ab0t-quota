@@ -130,7 +130,7 @@ if FEATURE_TRACK_LAST_SEEN:
 
 if BILLING_ENABLED:
     register_handler("auth.user.registered", grant_initial_credit)
-    register_handler("org.created", initialize_billing_account)
+    register_handler("org.member.added", track_new_seat)
 ```
 
 Both are idempotent — registering the same callable twice is a no-op
@@ -198,20 +198,29 @@ Rules:
 
 ## Available event types
 
-From auth's `GET /events/types` (the source of truth). Common ones:
+**Delivered to your webhook receiver today** — only these five types reach a
+subscription, and only where the platform's webhook delivery is switched on for
+your environment (ask ab0t support; with it off, no event arrives and no gift is
+granted). A handler on any other name never runs:
 
 | Event type | When it fires | Useful for |
 |---|---|---|
-| `auth.user.registered` | New user completes signup | initial credits, welcome email, provision first resource |
+| `auth.user.registered` | A new account signs up | initial credits (the library's default handler listens here), welcome email, provision first resource |
 | `auth.user.login` | User logs in | last-seen tracking, anomaly detection, session metrics |
-| `auth.user.logout` | User logs out | session cleanup |
-| `auth.token.refreshed` | Refresh-token grant succeeded | rolling token rotation, idle-timeout tracking |
-| `auth.token.revoked` | Token explicitly revoked | invalidate caches, kick websockets |
-| `auth.permission.granted` | Permission added to user | refresh perm caches, audit log |
-| `auth.permission.revoked` | Permission removed | same |
-| `org.created` | Organization created | provision billing account, initial config |
-| `org.member.added` | User joined an org | seat-tracking, welcome to team |
-| `org.member.removed` | User left an org | revoke per-org resources |
+| `org.member.added` | A new membership (also a person joining with an account they already have; also a service account or AI agent being created in the org: `data.role` `"service"`, `data.join_method` `"service_account"`) | seat-tracking, the opt-in member-joined gift |
+| `org.member.removed` | A membership ended | revoke per-org resources |
+| `auth.agent.suspended` | An AI agent was switched off because its human sponsor left the org (`data.agent_id`, `sponsor_user_id`, `reason: "sponsor_left"`, `suspended_at`) | stop or release that agent's running work and holds |
+
+**Listed but not delivered.** `GET /events/types` also lists types such as
+`auth.user.logout`, `auth.token.refreshed`, `auth.token.revoked`,
+`auth.permission.granted`, `auth.permission.revoked` and `org.created`. A
+subscription may name them, but no event of these types is delivered to it
+today.
+
+The member-joined gift does not skip service accounts or agents today: if you
+turn on `auth_events.grant_on_member_joined` and service accounts or agents can
+be created in the org you subscribed, each can receive the gift. Leave it off,
+or register your own handler that skips `data.join_method == "service_account"`.
 
 The full list is environment-dependent. Hit `GET <auth_url>/events/types`
 on your auth instance to see what's actually available.
@@ -301,26 +310,27 @@ async def update_last_seen(event):
     )
 ```
 
-### 3. Provision a billing account when an org is created
+### 3. Stop an AI agent's work when it is suspended
 
 ```python
-@on_auth_event("org.created")
-async def init_billing_account(event):
-    org_id = event["data"]["org_id"]
-    # Create a zero-balance account for the new org so the first
-    # /balance call returns 200, not 404.
-    await billing_client.ensure_account(org_id)
+@on_auth_event("auth.agent.suspended")
+async def stop_agent_work(event):
+    data = event["data"]   # agent_id, org_id, sponsor_user_id, reason, suspended_at
+    # Your own cleanup: stop the agent's running jobs, release its holds and seats.
+    await stop_jobs_for(data["agent_id"], data["org_id"])
 ```
 
-### 4. Invalidate caches when permissions change
+### 4. Invalidate caches when someone leaves an org
 
 ```python
-@on_auth_event("auth.permission.granted")
-@on_auth_event("auth.permission.revoked")
-async def bust_perm_cache(event):
-    user_id = event["data"]["user_id"]
-    await app.state.redis.delete(f"perms:user:{user_id}")
+@on_auth_event("org.member.removed")
+async def bust_member_cache(event):
+    data = event["data"]
+    await app.state.redis.delete(f"perms:user:{data['user_id']}:{data['org_id']}")
 ```
+
+(There is no webhook for permission changes or for org creation today; see
+*Available event types*.)
 
 ### 5. Welcome email on signup (delegated to background task)
 
@@ -505,9 +515,10 @@ pattern for your own handlers.
 
 ## Future use cases this enables
 
-The registry is generic; the lib doesn't know what events mean. Anything
-auth emits can have handlers registered. Examples we'd consider building
-into other services:
+The registry is generic; the lib doesn't know what events mean. Any event
+type can have handlers registered, but a handler runs only for the types
+auth delivers to webhooks (*Available event types*); the examples below that
+name other types are ideas that need auth to deliver those types first:
 
 - **payment-service**: `@on_auth_event("auth.permission.granted")` →
   enable enterprise features when an admin grants the perm.

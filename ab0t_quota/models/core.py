@@ -277,6 +277,47 @@ class BillingModel(str, Enum):
     SUBSCRIPTION_WITH_OVERAGE = "subscription_with_overage"
     SEAT_BASED = "seat_based"
     METERED = "metered"
+    # 0.7.3 — the Go library's experimental one-time purchase (no runtime in either library yet).
+    ONE_TIME_PURCHASE = "one_time_purchase"
+
+
+# 0.7.3 — one billing_model name set for both libraries (tests/billing_models_golden_20261128.json).
+# The Go library's names for the SAME meaning are accepted here as aliases, with a load-time warning
+# (billing_model_alias_warning): free_tier and enterprise had no rule of their own in the Go library
+# (exactly capacity_only: limits only), and its metered_billing is this library's metered (both
+# experimental, no runtime). Never a silent "treat one model as another": a name that means something
+# else is refused, as before.
+BILLING_MODEL_ALIASES: dict[str, str] = {
+    "free_tier": "capacity_only",
+    "enterprise": "capacity_only",
+    "metered_billing": "metered",
+}
+
+_BILLING_MODEL_SHORT_MEANING: dict[str, str] = {
+    "capacity_only": "limits only: the tier itself moves no money",
+    "consumption_only": "pay as you go from a prepaid balance",
+    "subscription_with_credits": "a recurring price that includes credit",
+    "subscription_unlock_only": "a recurring price that unlocks limits, no included credit",
+    "metered": "experimental: no runtime in either library yet",
+    "seat_based": "experimental: no runtime in either library yet",
+    "subscription_with_overage": "experimental: no runtime in either library yet",
+    "one_time_purchase": "experimental: no runtime in either library yet",
+}
+
+
+def billing_model_alias_warning(tier_id: str, name: str) -> str:
+    """The text both libraries print for a tier whose billing_model is an alias (shared golden)."""
+    canonical = BILLING_MODEL_ALIASES[name]
+    return (f'tier "{tier_id}": billing_model "{name}" is another name for "{canonical}" '
+            f'({_BILLING_MODEL_SHORT_MEANING[canonical]}); both libraries accept it — write '
+            f'"{canonical}" to silence this warning')
+
+
+def scheduled_grant_never_fires_warning(tier_id: str) -> str:
+    """0.7.3 — the text both libraries print for a credit_grant whose trigger no runtime fires."""
+    return (f'tier "{tier_id}": credit_grant.trigger "scheduled_period_start" is accepted but neither '
+            f'library fires it yet — this grant is never given (no periodic refill happens); use '
+            f'"signup", or grant the credit yourself through billing')
 
 
 # Experimental billing models gated by AB0T_QUOTA_ALLOW_EXPERIMENTAL_BILLING_MODELS.
@@ -289,6 +330,7 @@ _EXPERIMENTAL_BILLING_MODELS: frozenset[BillingModel] = frozenset({
     BillingModel.SUBSCRIPTION_WITH_OVERAGE,
     BillingModel.SEAT_BASED,
     BillingModel.METERED,
+    BillingModel.ONE_TIME_PURCHASE,
 })
 
 
@@ -522,6 +564,24 @@ class TierConfig(BaseModel):
                     "cap a previous tier set). Sent to billing with every tier change the "
                     "library makes. Absent = billing's account limits are left untouched.",
     )
+
+    @field_validator("billing_model", mode="before")
+    @classmethod
+    def _accept_billing_model_aliases(cls, value):
+        """0.7.3 — accept the Go library's names for the same meaning (BILLING_MODEL_ALIASES); refuse
+        a name that is neither, naming every accepted one. The warning for an alias is printed once at
+        startup by setup_quota (config_schema.billing_model_warnings — the text the Go library prints)."""
+        if isinstance(value, BillingModel) or not isinstance(value, str):
+            return value
+        if value in BILLING_MODEL_ALIASES:
+            return BILLING_MODEL_ALIASES[value]
+        if value not in {m.value for m in BillingModel}:
+            raise ValueError(
+                f"billing_model {value!r} is not a billing model. Accepted: "
+                f"{', '.join(m.value for m in BillingModel)} (experimental ones need "
+                f"AB0T_QUOTA_ALLOW_EXPERIMENTAL_BILLING_MODELS=true), or the other library's names "
+                f"{', '.join(f'{a} (= {c})' for a, c in BILLING_MODEL_ALIASES.items())}")
+        return value
 
     @field_validator("default_limits")
     @classmethod

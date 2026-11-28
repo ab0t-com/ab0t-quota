@@ -1,5 +1,87 @@
 # Changelog
 
+## [0.7.3] — 2026-11-28 — The library tells you on day one when your setup cannot move money the way your config says
+
+A PATCH release: no signature changed, nothing was removed, no setting's meaning changed. Two fixes make
+promised behaviour happen (the sign-up gift; a price list billing refused for a reason that clears
+without a restart); everything else is a warning, a capability value or a new check. Same contract as the
+Go `ab0t-quota-go` v0.3.2 (shared vectors `tests/billing_models_golden_20261128.json` and
+`tests/money_safety_golden_20261128.json`). A copy-paste notice for your team:
+`migrations/v0.7.2-to-v0.7.3/CLIENT_NOTICE.md`.
+
+### Fixed
+
+- **The default sign-up gift is wired again.** `setup_quota` built the gift's handler with a name that
+  did not exist in that scope; the error was caught and logged as "auth-event webhook setup failed", so
+  the handler was never registered and no sign-up gift was granted through `setup_quota`. It now uses
+  the engine's tier provider. Once auth delivers `auth.user.registered` to your receiver, the gift
+  arrives (once per person per company, as since 0.7.2).
+- **A price list refused with 403 is retried, rarely, and the message says what it means.** A 403 means
+  billing has not bound your service name to your account yet — not a key problem. The library retries
+  every 6 hours, at most 28 times (one week), then stops until restart. The capability reads
+  `refused(403: billing has not bound this service name to your account yet — not a key problem; run
+  authsetup status and send its price-list request to ab0t support; retrying every 6h)`. Other refusals (401, 422, …)
+  are unchanged: not retried, `refused(<status>)`.
+- `python -m ab0t_quota subscribe-events` subscribes to the events the gift needs —
+  `auth.user.registered`, plus `org.member.added` when the config sets
+  `auth_events.grant_on_member_joined` (new `--events`, `--config`). It sent
+  `auth.user.registered, auth.user.login` whatever the config said. An existing subscription for the
+  same endpoint that lacks the gift's events now exits 1 with the fix, instead of 0.
+- Auto-subscribe at startup asks only for event types auth delivers to webhooks (a handler on another
+  type is named in a warning); an explicit `event_types` list is sent as given.
+
+### Added
+
+- **One `billing_model` name set with the Go library.** The Go names load here as aliases with the same
+  meaning, and a startup warning naming the canonical one: `free_tier` and `enterprise` →
+  `capacity_only` (limits only), `metered_billing` → `metered` (experimental). `one_time_purchase` is
+  accepted as an experimental model (refused unless `AB0T_QUOTA_ALLOW_EXPERIMENTAL_BILLING_MODELS=true`,
+  like the other experimental ones). A name that means nothing is still refused, now naming every
+  accepted name.
+- **Startup warnings in both libraries' words:** a `credit_grant` with trigger `scheduled_period_start`
+  (accepted, never fired — no periodic refill happens); `tier_provider` `jwt` (tokens issued by the ab0t
+  auth service carry no tier claim); `tier_provider` `mesh` with no billing key (every customer gets
+  `default_tier`).
+- **`tier_provider` `jwt` reads the Go library's old default claim too.** The default claim stays
+  `org_tier`; with no `jwt_claim_key`, a token carrying only `tier` resolves to it when it names a tier
+  in your config (one token, one tier, in both libraries). The first token without the claim logs one
+  warning per process.
+- **Honest capabilities.** `paid` (`ON (billing key set)` / `OFF — <cause>` / `OFF (enable_paid=False)`)
+  and `credit_grant` (`on(<events>; subscribed <id>)` / `on(...; subscription: NOT verified …)` /
+  `off(<cause>)`) in `app.state.quota_capabilities` and `GET /quota/capabilities`. Paid mode switching
+  itself off while the config declares money (prices, a `credit_grant`, `pricing.products`) is now an
+  ERROR naming the cause; a missing `AB0T_CONSUMER_ORG_ID` says that it also leaves the gift's receiver
+  unmounted.
+- **`python -m ab0t_quota doctor --money`** — the money-safety checklist: paid mode, the price list,
+  the gift's events (and whether one arrived), the tier a paying org resolves to (`--org`,
+  `--expect-tier`), billing models valid for this runtime, dev escapes in production, the negative-balance
+  policy, and gifts that failed for good. Contacts nothing unless `--service-url` (reads the running
+  service's `/quota/capabilities`) or `--live` (read-only: auth's subscription, billing's tier, the
+  declared handler ledger). Anything it cannot see is `not_checked`, never `good`. `--json`,
+  `--fail-on-risk`, `--environment`.
+- `auth_events.DELIVERED_EVENT_TYPES`, `signup_gift_event_types(config)`,
+  `undelivered_event_types(...)`; `providers.resolve_jwt_tier(...)`; `config_schema.billing_model_warnings`,
+  `tier_provider_warnings`; `ab0t_quota.money_doctor`.
+
+### Fixed (late, before the cut)
+
+- **Auto-subscribe no longer calls an existing subscription "done" when it does not listen to the gift's events.**
+  It logs an ERROR naming the missing types and the fix, and `credit_grant` reads
+  `off(subscription <id> does not listen to …)`. The existing subscription is never changed (auth cannot edit
+  one). New: `auth_events.subscribe_on_startup_report()` returns `(id, missing)`; `subscribe_on_startup()` is
+  unchanged. Shared text: golden `existing_subscription_missing_events_template`.
+
+### Docs
+
+- `docs/cli.md` documents `doctor --money` and `subscribe-events --events/--config`.
+- The 403 text and `doctor --money`'s fix name `authsetup status` (authsetup 0.5.31 prints the support
+  reference to quote). The client notice carries an erratum for the 0.7.1 notice's 404 claim.
+
+### Upgrading
+
+Nothing is required. After the upgrade: run `python -m ab0t_quota doctor --money --live --org <an org
+that pays> --expect-tier <its tier>` once per environment, and read the startup warnings.
+
 ## [0.7.2] — 2026-11-27 — Changing your sign-up rule no longer gives existing customers the gift again
 
 A PATCH release: no signature changed, nothing was removed, no setting changed, and the request your

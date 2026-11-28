@@ -58,6 +58,10 @@ ALLOWLIST = {
                                 "D-10 (DECISIONS.md)"),
     "AUTH_SERVICE_URL":        ("presence-only startup call-out; value never read",
                                 "D-10 (DECISIONS.md)"),
+    # 0.7.3 (tickets/20261128_never_astray): `doctor --money` only — picks prod/staging/dev for its report when
+    # --environment and AB0T_ENVIRONMENT are absent; never changes runtime behaviour. Go quotactl reads the same.
+    "ENVIRONMENT":             ("report-only fallback in money_doctor._environment; value is prod/staging/dev, "
+                                "never a secret", "0.7.3 doctor --money"),
     "SNS_LIFECYCLE_TOPIC_ARN": ("presence-only DEPRECATED warning (transition tier); the "
                                 "VALUE read stays in the resolver's deprecated_env path",
                                 "D-10 (DECISIONS.md)"),

@@ -124,6 +124,52 @@ def _mesh_url(service: str) -> str:
     return _MESH_DEFAULTS[service]
 
 
+def _set_capability(app, key: str, value: str) -> None:
+    """0.7.3 — record one capability value on app.state.quota_capabilities (merged, never replaced:
+    every other writer copies the dict and keeps the keys it does not own)."""
+    caps = dict(getattr(app.state, "quota_capabilities", {}) or {})
+    caps[key] = value
+    app.state.quota_capabilities = caps
+
+
+def _credit_grant_after_subscribe(cg: str, sid, missing) -> Optional[str]:
+    """0.7.3 — the ``credit_grant`` capability after auto-subscribe ran, or None to leave it as is (the gift is
+    not "on"). ``missing`` = the asked-for types an existing subscription does not listen to. Pure."""
+    if not cg.startswith("on("):
+        return None
+    head = cg.split(";", 1)[0]
+    gift_lacks = [t for t in (missing or []) if t in (_GIFT_EVENTS)]
+    if sid and gift_lacks:
+        return (f"off(subscription {sid} does not listen to {', '.join(gift_lacks)} — no gift event arrives; "
+                f"see the auto-subscribe ERROR line for the fix, or run `python -m ab0t_quota doctor --money`)")
+    if sid:
+        return f"{head}; subscribed {sid})"
+    return (f"{head}; subscription: NOT verified — auto-subscribe neither created nor found one (AB0T_AUTH_* env "
+            f"missing, or auth refused: see the auto-subscribe log line); no gift event arrives without one — run "
+            f"`python -m ab0t_quota doctor --money`)")
+
+
+#: the events the sign-up gift listens on (auth_events.signup_gift_event_types, either opt-in state)
+_GIFT_EVENTS = ("auth.user.registered", "org.member.added")
+
+
+def config_declares_money(config: dict) -> bool:
+    """0.7.3 — does this config ask for money to move? A pricing.products table, a tier price, a
+    credit_grant / legacy initial_credit, or billing_integration.cost_resource_key. Pure."""
+    if not isinstance(config, dict):
+        return False
+    pricing = config.get("pricing")
+    if isinstance(pricing, dict) and pricing.get("products"):
+        return True
+    bi = config.get("billing_integration")
+    if isinstance(bi, dict) and bi.get("cost_resource_key"):
+        return True
+    for tier in config.get("tiers") or []:
+        if isinstance(tier, dict) and (tier.get("price") or tier.get("credit_grant") or tier.get("initial_credit")):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Public surface returned to the consumer
 # ---------------------------------------------------------------------------
@@ -282,6 +328,13 @@ def setup_quota(
     # (the same text the Go library prints). Behaviour is unchanged: Python keeps true for both.
     from .config_schema import default_divergence_warnings
     for _msg in default_divergence_warnings(config):
+        logger.warning("%s", _msg)
+    # 0.7.3: the other library's billing_model names (accepted as aliases), a grant no runtime fires,
+    # and a tier source that cannot see a paying customer — said at startup, in both libraries' words.
+    from .config_schema import billing_model_warnings, tier_provider_warnings
+    from .mesh_env import service_api_key as _billing_key_of
+    for _msg in billing_model_warnings(config) + tier_provider_warnings(
+            config, billing_key_present=bool(_billing_key_of("billing")), billing_url=_mesh_url("billing")):
         logger.warning("%s", _msg)
 
     # D-10: loud startup call-out for deprecated generic env names left behind
@@ -479,6 +532,19 @@ def setup_quota(
     )
     if enable_paid and offline:
         logger.warning("offline mode: paid-tier surface NOT wired (no mesh clients constructed)")
+    # 0.7.3: paid mode and the sign-up gift are capability values, never only a log line — a
+    # service that declares money but is not wired to move it says so in the snapshot
+    # (app.state.quota_capabilities → /quota/capabilities and `doctor --money`).
+    if not enable_paid or offline:
+        _why = "enable_paid=False" if not enable_paid else "offline mode"
+        _set_capability(app, "paid", f"OFF ({_why})")
+        _set_capability(app, "credit_grant",
+                        f"off({_why}: the auth-event receiver and the sign-up gift are not wired)")
+        if not enable_paid and config_declares_money(config):
+            logger.warning(
+                "PAID MODE OFF (setup_quota(enable_paid=False)) while quota-config.json declares money "
+                "(prices, a credit_grant or pricing.products): priced usage is NOT sent to billing and no "
+                "sign-up gift is granted. Remove enable_paid=False once this service meters usage.")
 
     # === ASYNC PHASE — composed into the app's lifespan =======================
 
@@ -855,10 +921,16 @@ def setup_quota(
             from . import auth_events as _ae
             if _ae.registered_event_types() and not offline:
                 async def _do_subscribe():
+                    sid, missing = None, []
                     try:
-                        await _ae.subscribe_on_startup()
+                        sid, missing = await _ae.subscribe_on_startup_report()
                     except Exception as e:
                         logger.warning("auth-event auto-subscribe failed: %s", e)
+                    # 0.7.3: the sign-up gift's capability says whether a subscription exists and listens.
+                    _cg = str((getattr(_app.state, "quota_capabilities", {}) or {}).get("credit_grant", ""))
+                    _new = _credit_grant_after_subscribe(_cg, sid, missing)
+                    if _new is not None:
+                        _set_capability(_app, "credit_grant", _new)
                 asyncio.create_task(_do_subscribe())
         except Exception as e:
             logger.warning("auth-event auto-subscribe scheduling failed: %s", e)
@@ -1397,9 +1469,16 @@ def _build_tier_provider(config: dict, redis: Redis) -> TierProvider:
         )
 
     if provider_type == "jwt":
+        # 0.7.3: one default claim in both libraries (org_tier); with no jwt_claim_key the Go
+        # library's old default ("tier") is read too, only when it names a tier in this config.
+        from .config_schema import JWT_DEFAULT_CLAIM, JWT_LEGACY_CLAIM
+        claim_key = tier_cfg.get("jwt_claim_key") or JWT_DEFAULT_CLAIM
+        known = [t.get("tier_id") for t in (config.get("tiers") or []) if isinstance(t, dict)]
         return JWTTierProvider(
-            claim_key=tier_cfg.get("jwt_claim_key", "org_tier"),
+            claim_key=claim_key,
             default_tier=tier_cfg.get("default_tier", "free"),
+            legacy_claim_keys=() if tier_cfg.get("jwt_claim_key") else (JWT_LEGACY_CLAIM,),
+            known_tiers=[k for k in known if k],
         )
 
     return StaticTierProvider(default_tier=tier_cfg.get("default_tier", "free"))
@@ -2358,10 +2437,20 @@ def _wire_paid_tier_sync(
     sns_topic_arn = resolve_sns_topic(config).value
 
     if not (billing_api_key or payment_api_key):
-        logger.warning("enable_paid=True but no billing/payment API key set "
-                       "(BILLING_SERVICE_API_KEY / PAYMENT_SERVICE_API_KEY — the names "
-                       "`authsetup connect billing|payment` prints — or AB0T_MESH_API_KEY); "
-                       "skipping paid-tier wiring")
+        # 0.7.3: paid mode switching itself off is a capability value and, when the config declares
+        # money, an ERROR naming the cause — it used to be one WARNING line.
+        _why = ("enable_paid=True but no billing/payment API key is set (BILLING_SERVICE_API_KEY / "
+                "PAYMENT_SERVICE_API_KEY — the names `authsetup connect billing|payment` prints — or "
+                "AB0T_MESH_API_KEY)")
+        _set_capability(app, "paid", f"OFF — {_why}")
+        _set_capability(app, "credit_grant", "off(no billing key: the auth-event receiver and the sign-up "
+                                             "gift are not wired)")
+        if config_declares_money(config):
+            logger.error("PAID MODE OFF: %s. quota-config.json declares money (prices, a credit_grant or "
+                         "pricing.products), so priced usage is NOT sent to billing and no sign-up gift is "
+                         "granted. Fix: set BILLING_SERVICE_API_KEY (billing at %s).", _why, _mesh_url("billing"))
+        else:
+            logger.warning("%s; skipping paid-tier wiring", _why)
         if cost_resource_key and not sns_topic_arn:
             logger.error(
                 "LIFECYCLE EVENTS CANNOT REACH BILLING: billing_integration.cost_resource_key is "
@@ -2468,10 +2557,20 @@ def _wire_paid_tier_sync(
             logger.info("heartbeat monitor disabled (default; DEPRECATED/superseded by "
                         "observed_usage_provider — D-67)")
 
+    _set_capability(app, "paid", "ON (billing key set)" if billing_api_key else
+                    "ON (payment key only — BILLING_SERVICE_API_KEY is not set, so usage cannot reach billing)")
+
     # Billing/payment proxy router
     if not consumer_org_id:
-        logger.warning("enable_paid=True but AB0T_CONSUMER_ORG_ID not set; "
-                       "billing router not mounted")
+        # 0.7.3: this early return also skips the auth-event receiver below — say so, as a
+        # capability and in the log, instead of a line about the billing router only.
+        _set_capability(app, "credit_grant", "off(AB0T_CONSUMER_ORG_ID not set: the billing router AND the "
+                                             "auth-event receiver were not mounted, so no sign-up gift can arrive)")
+        _log = logger.error if (config_declares_money(config) and os.getenv("AB0T_AUTH_WEBHOOK_SECRET")) \
+            else logger.warning
+        _log("enable_paid=True but AB0T_CONSUMER_ORG_ID not set; billing router NOT mounted and the "
+             "auth-event receiver NOT mounted (no sign-up gift will be granted) — set AB0T_CONSUMER_ORG_ID "
+             "(your service's org id)")
         return state
 
     try:
@@ -2617,6 +2716,11 @@ def _wire_paid_tier_sync(
             # 0.7.1: the company's opt-in — a person who joins with an account they already
             # have (auth's org.member.added) also gets the sign-up gift, once per person.
             member_joined = _ae.member_joined_grants_enabled(config)
+            # 0.7.3: `provider` was a name from setup_quota's scope, undefined here — the NameError was
+            # caught below as "auth-event webhook setup failed", so the default sign-up handler was never
+            # registered and no gift was ever granted through setup_quota. Use the engine's provider
+            # (the one enforcement uses), else build it from the config.
+            provider = getattr(engine, "_tier_provider", None) or _build_tier_provider(config, redis)
             _handler_kwargs = dict(
                 initial_credits=legacy_initial_credits,
                 tier_provider=provider,
@@ -2663,11 +2767,25 @@ def _wire_paid_tier_sync(
                 "(%d legacy initial_credits + tier_registry with %d tiers)",
                 len(legacy_initial_credits), len(tiers),
             )
+            # 0.7.3: "on" names the delivered events the gift listens on; the subscription state is
+            # filled in by the lifespan's auto-subscribe (never "on" for a subscription nobody made).
+            _set_capability(app, "credit_grant",
+                            f"on({', '.join(_ae.signup_gift_event_types(config))}; subscription: not yet checked)")
+            # A consumer handler on a type auth never delivers is dead code from a real delivery.
+            _dead = _ae.undelivered_event_types(_ae.registered_event_types())
+            if _dead:
+                logger.warning("auth-event: %s", _ae.undelivered_subscription_warning(_dead))
         except Exception as e:
-            logger.warning("auth-event webhook setup failed: %s", e)
+            _set_capability(app, "credit_grant", f"OFF — auth-event webhook setup failed ({type(e).__name__})")
+            logger.error("auth-event webhook setup failed — no sign-up gift will be granted: %s", e)
     else:
-        logger.info("AB0T_AUTH_WEBHOOK_SECRET not set — auth-event webhook disabled "
-                    "(initial credits will not auto-grant on registration)")
+        _set_capability(app, "credit_grant", "off(AB0T_AUTH_WEBHOOK_SECRET not set: the auth-event receiver is "
+                                             "not mounted, so no sign-up gift can arrive)")
+        _gift_declared = any(isinstance(t, dict) and (t.get("credit_grant") or t.get("initial_credit"))
+                             for t in (config.get("tiers") or []))
+        (logger.warning if _gift_declared else logger.info)(
+            "AB0T_AUTH_WEBHOOK_SECRET not set — auth-event webhook disabled "
+            "(initial credits will not auto-grant on registration)")
 
     return state
 
